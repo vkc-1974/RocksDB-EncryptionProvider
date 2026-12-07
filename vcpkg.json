@@ -1,0 +1,16 @@
+{
+    "name": "rocksdb-ep",
+    "version": "1.0.0",
+    "dependencies": [
+        "rocksdb",
+        "spdlog",
+        {
+            "name": "openssl",
+            "features": [ "tools", "ssl3" ]
+        },
+        "boost-serialization",
+        "boost-test",
+        "boost-program-options"
+    ],
+    "builtin-baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866"
+}

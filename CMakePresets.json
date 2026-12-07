@@ -1,0 +1,108 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "msbuild-x64",
+      "description": "MSBuild x64 root configuration",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "toolset": "host=x64",
+      "binaryDir": "${sourceDir}/build/x64"
+    },
+    {
+      "name": "msbuild-win32",
+      "description": "MSBuild Win32 root configuration",
+      "hidden": true,
+      "generator": "Visual Studio 17 2022",
+      "architecture": "Win32",
+      "toolset": "host=x64",
+      "binaryDir": "${sourceDir}/build/Win32"
+    },
+    {
+      "name": "win32",
+      "inherits": [ "msbuild-win32" ]
+    },
+    {
+      "name": "x64",
+      "inherits": [ "msbuild-x64" ]
+    },
+    {
+      "name": "linux",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win32-deb",
+      "configurePreset": "win32",
+      "configuration": "Debug"
+    },
+    {
+      "name": "win32-rel",
+      "configurePreset": "win32",
+      "configuration": "Release"
+    },
+    {
+      "name": "x64-deb",
+      "configurePreset": "x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "x64-rel",
+      "configurePreset": "x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "linux",
+      "configurePreset": "linux"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "verbose",
+      "hidden": true,
+      "output" : {
+        "verbosity": "verbose"
+      }
+    },
+    {
+      "name": "win32-deb",
+      "inherits": ["verbose"],
+      "configurePreset": "win32",
+      "configuration": "Debug"
+    },
+    {
+      "name": "win32-rel",
+      "inherits": ["verbose"],
+      "configurePreset": "win32",
+      "configuration": "Release"
+    },
+    {
+      "name": "x64-deb",
+      "inherits": ["verbose"],
+      "configurePreset": "x64",
+      "configuration": "Debug"
+    },
+    {
+      "name": "x64-rel",
+      "inherits": ["verbose"],
+      "configurePreset": "x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "linux",
+      "inherits": ["verbose"],
+      "configurePreset": "linux"
+    }
+  ]
+}
