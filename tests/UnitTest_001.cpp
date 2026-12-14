@@ -43,18 +43,56 @@
 /* Ok */
 #define ENCRYPTION_HEADER_VALIDATION_TESTS
 
+/**
+ * @file UnitTest_001.cpp
+ * @brief Boost.Test suite for the project: AES block/stream cipher, queue
+ *        serialization, persistent FIFO queue and encryption header
+ *        validation.
+ *
+ * Test groups are enabled with the feature macros at the top of the file
+ * (`BLOCK_ENCRYPT_DECRYPT_TESTS`, `STREAM_ENCRYPT_DECRYPT_TESTS`, ...). The
+ * helpers below build the shared test data and the encryption-header images;
+ * every test case then reuses them.
+ */
+
+/**
+ * @brief Implementation details of the unit tests (not part of the API).
+ */
 namespace
 {
+/// @brief Tolerance used to compare floating-point test data.
 constexpr double Epsylon = 0.000000001;
 
+/**
+ * @brief Test element stored in the persistent queue.
+ *
+ * Mirrors `PersistenceQueueMessage` but is defined locally to keep the tests
+ * independent from the demo application.
+ */
 struct TestData
 {
+    /// @brief Text field used to check string round-trips.
     std::string field1_{};
+
+    /// @brief Second text field used to check string round-trips.
     std::string field2_{};
+
+    /// @brief Unsigned field used to check integral round-trips.
     std::size_t field3_{};
+
+    /// @brief Floating-point field compared with `Epsylon` tolerance.
     double field4_{};
+
+    /// @brief 16-bit signed field used to check narrow integral round-trips.
     std::int16_t field5_{};
 
+    /**
+     * @brief Serializes/deserializes the test element.
+     *
+     * @tparam Archive Boost archive type.
+     * @param[in,out] aArchive Archive to write to or read from.
+     * @param[in]     aVersion Archive version (unused).
+     */
     template<class Archive>
         void serialize(Archive& aArchive, const unsigned int aVersion) {
         aArchive & field1_;
@@ -65,9 +103,25 @@ struct TestData
     }
 };
 
+/**
+ * @brief Serializer of `TestData` for `PersistentQueue`.
+ *
+ * Produces a Boost binary archive padded to the requested alignment.
+ */
 class Serializer
 {
 public:
+    /**
+     * @brief Serializes a `TestData` value into an aligned buffer.
+     *
+     * @param[in]     aValue     Value to serialize.
+     * @param[in]     aAlignment Alignment in bytes applied to the payload.
+     * @param[in,out] aBufferSize On input: capacity limit; on output: actual
+     *                           payload size.
+     *
+     * @return Owning pointer to the serialized bytes, or an empty pointer if
+     *         the payload does not fit into @p aBufferSize.
+     */
     std::unique_ptr<char[]> operator()(const TestData& aValue,
                                        const std::size_t aAlignment,
                                        std::size_t& aBufferSize)
@@ -89,9 +143,25 @@ public:
     }
 };
 
+/**
+ * @brief Deserializer of `TestData` for `PersistentQueue`.
+ *
+ * Restores a value from a Boost binary archive.
+ */
 class Deserializer
 {
 public:
+    /**
+     * @brief Deserializes a `TestData` value from a binary buffer.
+     *
+     * @param[in]  aRawData     Serialized bytes.
+     * @param[in]  aRawDataSize Number of bytes in @p aRawData.
+     * @param[in]  aAlignment   Expected payload alignment; the size must be a
+     *                          multiple of it.
+     * @param[out] aValue       Value to restore.
+     *
+     * @return `true` on success, `false` if the size is not aligned.
+     */
     bool operator()(const void* aRawData,
                     const std::size_t aRawDataSize,
                     const std::size_t aAlignment,
@@ -107,6 +177,7 @@ public:
     }
 };
 
+/// @brief Cyclic serialization/queue test data set (including empty values).
 const TestData TestArray[] = {
     { .field1_ = "",         .field2_ = "",                  .field3_ = 0,       .field4_ = 0.0,      .field5_ =  0 },
     { .field1_ = "012345",   .field2_ = "A-B-C-D-E-F",       .field3_ = 1002003, .field4_ = -123.456, .field5_ = -1 },
@@ -120,16 +191,39 @@ const TestData TestArray[] = {
     { .field1_ = "56789",    .field2_ = "I-G-H-I-J-K",       .field3_ = 8000001, .field4_ = -0.67338, .field5_ = -3 }
 };
 
+/// @brief Database path for AES-128 (16-byte key) queue tests.
 constexpr char TestFile_128[] = "fifo_queue.16.128.db";
+
+/// @brief Database path for AES-192 (24-byte key) queue tests.
 constexpr char TestFile_192[] = "fifo_queue.24.192.db";
+
+/// @brief Database path for AES-256 (32-byte key) queue tests.
 constexpr char TestFile_256[] = "fifo_queue.32.256.db";
 
+/// @brief 16-byte AES-128 test key.
 const std::string Key128 = "0123456789ABCDEF";
+
+/// @brief 24-byte AES-192 test key.
 const std::string Key192 = "0123456789ABCDEFfedcba98";
+
+/// @brief 32-byte AES-256 test key.
 const std::string Key256 = "0123456789ABCDEFfedcba9876543210";
+
+/// @brief 16-byte (128-bit) test IV / CTR counter block.
 const std::string IV128 = "qwertyasdfghzxcv";
 
 #ifdef BLOCK_ENCRYPT_DECRYPT_TESTS
+/**
+ * @brief Encrypts and decrypts `aDataSize` bytes in single-block mode.
+ *
+ * Verifies that block-by-block encryption with `AESBlockCipher` produces
+ * ciphertext different from the plaintext and that decryption restores it.
+ *
+ * @param[in] aDataSize Number of bytes to process (must be a multiple of the
+ *                      AES block size).
+ * @param[in] aKey      AES key (16/24/32 bytes).
+ * @param[in] aIV       16-byte IV.
+ */
 void doBlockEncryptDecryptTest(const std::size_t aDataSize,
                                const std::string& aKey,
                                const std::string& aIV)
@@ -200,6 +294,19 @@ void doBlockEncryptDecryptTest(const std::size_t aDataSize,
 #endif //  BLOCK_ENCRYPT_DECRYPT_TESTS
 
 #ifdef STREAM_ENCRYPT_DECRYPT_TESTS
+/**
+ * @brief Encrypts and decrypts a buffer at an offset with `AES_CTR_CipherStream`.
+ *
+ * Besides the basic round-trip, decrypts the ciphertext a second time in
+ * overlapping windows with increasing stream offsets, verifying that random
+ * access produces the same plaintext as a single pass.
+ *
+ * @param[in] aStreamName Stream name (diagnostics).
+ * @param[in] aOffset     Initial file offset of the buffer.
+ * @param[in] aDataSize   Number of bytes to process.
+ * @param[in] aKey        AES key (16/24/32 bytes).
+ * @param[in] aIV         16-byte IV.
+ */
 void doStreamEncryptDecryptTest(const std::string& aStreamName,
                                 const std::uint64_t aOffset,
                                 const std::size_t aDataSize,
@@ -266,6 +373,13 @@ void doStreamEncryptDecryptTest(const std::string& aStreamName,
 #endif //  STREAM_ENCRYPT_DECRYPT_TESTS
 
 #ifdef SIMPLE_SERIALIZE_DESERIALIZE_TESTS
+/**
+ * @brief Checks a single serialize/deserialize round-trip.
+ *
+ * @tparam SerializerClass   Serializer type under test.
+ * @tparam DeserializerClass Deserializer type under test.
+ * @param[in] aAlignment Alignment passed to both serializer and deserializer.
+ */
 template <typename SerializerClass, typename DeserializerClass> void doSimpleSerializeDeserializeTest(const std::size_t aAlignment)
 {
     using Serializer_t = SerializerClass;
@@ -306,6 +420,14 @@ template <typename SerializerClass, typename DeserializerClass> void doSimpleSer
 #endif // SIMPLE_SERIALIZE_DESERIALIZE_TESTS
 
 #ifdef SIMPLE_SERIALIZE_DESERIALIZE_TESTS
+/**
+ * @brief Checks serialize/deserialize round-trips for every element of
+ *        `TestArray`.
+ *
+ * @tparam SerializerClass   Serializer type under test.
+ * @tparam DeserializerClass Deserializer type under test.
+ * @param[in] aAlignment Alignment passed to both serializer and deserializer.
+ */
 template <typename SerializerClass, typename DeserializerClass> void doCyclicSimpleSerializeDeserializeTest(const std::size_t aAlignment)
 {
     using Serializer_t = SerializerClass;
@@ -340,6 +462,15 @@ template <typename SerializerClass, typename DeserializerClass> void doCyclicSim
 #endif //  SIMPLE_SERIALIZE_DESERIALIZE_TESTS
 
 #ifdef SIMPLE_PERSISTENT_QUEUE_TESTS
+/**
+ * @brief Single enqueue/get/pop cycle of an unencrypted `PersistentQueue`.
+ *
+ * @tparam SerializerClass   Serializer type.
+ * @tparam DeserializerClass Deserializer type.
+ * @tparam MaxRawDataSize    Maximum serialized element size.
+ * @tparam BlockSize         Queue data alignment.
+ * @param[in] aDBFile Database path (removed by the caller).
+ */
 template <typename SerializerClass,
           typename DeserializerClass,
           std::size_t MaxRawDataSize = PersistentQueueLimits::RocksDBMaxRawDataSize,
@@ -385,6 +516,16 @@ void doSimplePersistentQueueTest(const std::filesystem::path aDBFile)
 #endif //  SIMPLE_PERSISTENT_QUEUE_TESTS
 
 #ifdef CYCLIC_SIMPLE_PERSISTENT_QUEUE_TESTS
+/**
+ * @brief Enqueues and then drains `TestArray` several times, checking FIFO
+ *        order and value integrity.
+ *
+ * @tparam SerializerClass   Serializer type.
+ * @tparam DeserializerClass Deserializer type.
+ * @tparam MaxRawDataSize    Maximum serialized element size.
+ * @tparam BlockSize         Queue data alignment.
+ * @param[in] aDBFile Database path (removed by the caller).
+ */
 template <typename SerializerClass,
           typename DeserializerClass,
           std::size_t MaxRawDataSize = PersistentQueueLimits::RocksDBMaxRawDataSize,
@@ -433,6 +574,20 @@ void doCyclicSimplePersistentQueueTest(const std::filesystem::path aDBFile)
 #endif //  CYCLIC_SIMPLE_PERSISTENT_QUEUE_TESTS
 
 #if defined(CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS) || defined(CYCLIC_REOPEN_ENCRYPTED_PERSISTENT_QUEUE_TESTS)
+/**
+ * @brief Fills a queue, closes and reopens the database, then drains it.
+ *
+ * Verifies that the FIFO state survives a process restart (counters are
+ * persisted) and that data decrypts correctly when @p aKey is not empty.
+ *
+ * @tparam SerializerClass   Serializer type.
+ * @tparam DeserializerClass Deserializer type.
+ * @tparam MaxRawDataSize    Maximum serialized element size.
+ * @tparam BlockSize         Queue data alignment.
+ * @param[in] aKey      Master key; an empty blob disables encryption.
+ * @param[in] aDBFile   Database path (recreated by the helper).
+ * @param[in] aMaxLoops Number of `TestArray` passes to enqueue.
+ */
 template <typename SerializerClass,
           typename DeserializerClass,
           std::size_t MaxRawDataSize = PersistentQueueLimits::RocksDBMaxRawDataSize,
@@ -515,15 +670,33 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 //         * file IV     - 16 bytes (for a 128-bit key)
 //         * zero padding up to 1024 bytes
 //
+
+/// @brief Total encryption header (file prefix) size in bytes.
 constexpr std::size_t HeaderSize = 1024;
+
+/// @brief Length of the header magic string (`"Encrypted"`).
 constexpr std::size_t HeaderMagicLength = 9;
+
+/// @brief Offset of the one-byte file key length field.
 constexpr std::size_t HeaderKeyLengthOffset = HeaderMagicLength;
+
+/// @brief Offset of the file key (assuming a 16-byte key).
 constexpr std::size_t HeaderKeyOffset = HeaderKeyLengthOffset + 1;
+
+/// @brief Offset of the one-byte IV length field (16-byte key).
 constexpr std::size_t HeaderIVLengthOffset128 = HeaderKeyOffset + 16;
+
+/// @brief Offset of the file IV (16-byte key).
 constexpr std::size_t HeaderIVOffset128 = HeaderIVLengthOffset128 + 1;
 
+/// @brief File name used when creating/parsing test headers.
 constexpr char HeaderTestFileName[] = "header_test_file";
 
+/**
+ * @brief Builds a valid encryption header with the AES-128 test key.
+ *
+ * @return `HeaderSize` bytes: magic, wrapped key, IV and zero padding.
+ */
 std::vector<char> MakeValidEncryptionHeader()
 {
     ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
@@ -537,6 +710,15 @@ std::vector<char> MakeValidEncryptionHeader()
     return sHeader;
 }
 
+/**
+ * @brief Tries to create a cipher stream from a (possibly malformed) header.
+ *
+ * @param[in] aHeader Header bytes.
+ * @param[in] aSize   Number of bytes to expose as the prefix (allows
+ *                    simulating truncated headers).
+ *
+ * @return Status returned by `CreateCipherStream`.
+ */
 ROCKSDB_NAMESPACE::Status TryCreateCipherStream(const std::vector<char>& aHeader,
                                                 const std::size_t aSize)
 {
@@ -551,10 +733,19 @@ ROCKSDB_NAMESPACE::Status TryCreateCipherStream(const std::vector<char>& aHeader
 }
 #endif //  ENCRYPTION_HEADER_VALIDATION_TESTS
 
+/**
+ * @brief Suite fixture which removes the queue test databases.
+ *
+ * Runs before and after the suite, so tests always start with clean RocksDB
+ * directories.
+ */
 class TestSuiteFixture_PersistentQueue
 {
 public:
 
+    /**
+     * @brief Removes the test databases before the suite runs.
+     */
     inline TestSuiteFixture_PersistentQueue()
     {
         std::error_code sErrorCode;
@@ -563,6 +754,9 @@ public:
         std::filesystem::remove_all(TestFile_256, sErrorCode);
     }
 
+    /**
+     * @brief Removes the test databases after the suite finishes.
+     */
     inline ~TestSuiteFixture_PersistentQueue()
     {
         std::error_code sErrorCode;

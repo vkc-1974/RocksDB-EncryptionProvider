@@ -9,8 +9,29 @@
 #include <boost/serialization/vector.hpp>
 #include "BaseTypes.h"
 
+/**
+ * @file BaseUtils.h
+ * @brief Stream/date helpers and Boost.Serialization support for
+ *        `utils::time_point_t`.
+ */
+
+/**
+ * @brief Generic utility helpers used across the project.
+ */
 namespace utils
 {
+/**
+ * @brief Pads a stream with zero bytes up to the requested alignment.
+ *
+ * The current stream size is padded with `'\0'` bytes so that the resulting
+ * size becomes a multiple of @p aAlignment.
+ *
+ * @param[in,out] aStream    Stream to pad.
+ * @param[in]     aAlignment Alignment in bytes; must be greater than 0.
+ *
+ * @note The padding is computed as `(aAlignment - size % aAlignment) % aAlignment`,
+ *       so an already aligned stream is left unchanged.
+ */
 inline void alignStream(std::stringstream& aStream,
                         const std::size_t aAlignment)
 {
@@ -21,6 +42,13 @@ inline void alignStream(std::stringstream& aStream,
     }
 }
 
+/**
+ * @brief Formats a time point as an ISO-8601 UTC string.
+ *
+ * @param[in] aTPoint Time point to format.
+ *
+ * @return String in the `YYYY-MM-DDTHH:MM:SSZ` format.
+ */
 inline std::string toISO8601UTC(const utils::time_point_t& aTPoint)
 {
     auto sT = std::chrono::system_clock::to_time_t(aTPoint);
@@ -30,6 +58,16 @@ inline std::string toISO8601UTC(const utils::time_point_t& aTPoint)
     return sOStream.str();
 }
 
+/**
+ * @brief Parses an ISO-8601 UTC string into a time point.
+ *
+ * @param[in] aISOStr String in the `YYYY-MM-DDTHH:MM:SSZ` format.
+ *
+ * @return Parsed time point, or a default-constructed time point (epoch) if
+ *         parsing failed.
+ *
+ * @note Trailing characters after the parsed prefix are not rejected.
+ */
 inline utils::time_point_t fromISO8601UTC(const std::string& aISOStr)
 {
     std::tm sTM = {};
@@ -48,9 +86,21 @@ inline utils::time_point_t fromISO8601UTC(const std::string& aISOStr)
 
 } // namespace utils
 
+/**
+ * @brief Boost.Serialization support for `std::chrono::system_clock::time_point`.
+ */
 namespace boost {
 namespace serialization {
 
+/**
+ * @brief Serializes/deserializes a time point as a `std::time_t` timestamp.
+ *
+ * @tparam Archive Boost archive type.
+ * @param[in,out] aArchive   Archive to read from or write to.
+ * @param[in,out] aTimePoint Time point being serialized/deserialized.
+ *
+ * @note The third parameter is the Boost archive version; it is unused.
+ */
 template<class Archive> void serialize(Archive& aArchive,
                                        utils::time_point_t& aTimePoint,
                                        const unsigned int /* aVersion */)

@@ -28,12 +28,28 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 
 ## Build notes
 
-- Configure: `cmake --preset linux`
-- Build: `cmake --build --preset linux`
+- Configure: `cmake --preset linux` (GNU Make generator)
+- Build: `cmake --build --preset linux --parallel "$(nproc)"`
 - Binaries:
   - Unit tests: `build/bin/UnitTest_001`
   - Queue writer: `build/bin/QueueWriter`
   - Queue reader: `build/bin/QueueReader`
+
+> Note: the `linux` preset uses the `Unix Makefiles` generator. If the build
+> directory was created by an older preset with another generator (e.g. Ninja),
+> remove `build/linux` before configuring.
+
+## Documentation
+
+API documentation is generated with [Doxygen](https://www.doxygen.nl/) and is
+disabled by default:
+
+- Configure with docs enabled: `cmake --preset linux -DROCKSDB_EP_BUILD_DOCS=ON`
+- Build the docs: `cmake --build build/linux --target docs`
+- Open: `build/linux/docs/html/index.html`
+
+The Doxyfile template lives in `docs/Doxyfile.in`; documentation warnings are
+treated as errors.
 
 ## Run Unit Tests
 

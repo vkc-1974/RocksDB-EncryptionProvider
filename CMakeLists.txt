@@ -45,7 +45,13 @@ message(STATUS "VCPKG_TARGET_TRIPLET: ${VCPKG_TARGET_TRIPLET}")
 make_var_path(${VCPKG_ROOT} "scripts/buildsystems/vcpkg.cmake" CMAKE_TOOLCHAIN_FILE)
 message(STATUS "CMAKE_TOOLCHAIN_FILE: ${CMAKE_TOOLCHAIN_FILE}")
 
-project("rocksdb-ep")
+project("rocksdb-ep" VERSION 1.0.0)
+
+#
+# API documentation is optional and disabled by default; enable it with
+# `-DROCKSDB_EP_BUILD_DOCS=ON` and build the `docs` target (requires Doxygen)
+#
+option(ROCKSDB_EP_BUILD_DOCS "Build API documentation with Doxygen" OFF)
 
 set(A_MASK "*.a")
 set(LIB_MASK "*.lib")
@@ -131,5 +137,32 @@ find_package(Boost REQUIRED COMPONENTS serialization unit_test_framework program
 add_subdirectory(src)
 add_subdirectory(tests)
 add_subdirectory(apps)
+
+#
+# API documentation (Doxygen). The target is not a part of ALL and is built
+# only on demand: `cmake --build <build-dir> --target docs`
+#
+if (ROCKSDB_EP_BUILD_DOCS)
+  find_package(Doxygen 1.9.8 REQUIRED OPTIONAL_COMPONENTS dot)
+
+  set(DOXYGEN_INPUT_DIR "${PROJECT_SOURCE_DIR}")
+  set(DOXYGEN_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/docs")
+
+  if (DOXYGEN_DOT_FOUND)
+    set(DOXYGEN_HAVE_DOT "YES")
+  else()
+    set(DOXYGEN_HAVE_DOT "NO")
+  endif()
+
+  configure_file("${PROJECT_SOURCE_DIR}/docs/Doxyfile.in"
+                 "${CMAKE_CURRENT_BINARY_DIR}/Doxyfile"
+                 @ONLY)
+
+  add_custom_target(docs
+      COMMAND "${DOXYGEN_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}/Doxyfile"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+      COMMENT "Generating API documentation with Doxygen"
+      VERBATIM)
+endif()
 
 message(STATUS "CMAKE_INSTALL_PREFIX: ${CMAKE_INSTALL_PREFIX}")
