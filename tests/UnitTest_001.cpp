@@ -24,6 +24,7 @@
 #undef CYCLIC_SIMPLE_PERSISTENT_QUEUE_TESTS
 #undef CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS
 #undef ENCRYPTION_HEADER_VALIDATION_TESTS
+#undef PERSISTENT_QUEUE_ATOMICITY_TESTS
 
 
 /* Ok */
@@ -42,6 +43,8 @@
 #define CYCLIC_REOPEN_ENCRYPTED_PERSISTENT_QUEUE_TESTS
 /* Ok */
 #define ENCRYPTION_HEADER_VALIDATION_TESTS
+/* Ok */
+#define PERSISTENT_QUEUE_ATOMICITY_TESTS
 
 /**
  * @file UnitTest_001.cpp
@@ -199,6 +202,9 @@ constexpr char TestFile_192[] = "fifo_queue.24.192.db";
 
 /// @brief Database path for AES-256 (32-byte key) queue tests.
 constexpr char TestFile_256[] = "fifo_queue.32.256.db";
+
+/// @brief Database path for queue atomicity/reopen tests.
+constexpr char TestFile_Atomicity[] = "fifo_queue.atomicity.db";
 
 /// @brief 16-byte AES-128 test key.
 const std::string Key128 = "0123456789ABCDEF";
@@ -752,6 +758,7 @@ public:
         std::filesystem::remove_all(TestFile_128, sErrorCode);
         std::filesystem::remove_all(TestFile_192, sErrorCode);
         std::filesystem::remove_all(TestFile_256, sErrorCode);
+        std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
     }
 
     /**
@@ -763,6 +770,7 @@ public:
         std::filesystem::remove_all(TestFile_128, sErrorCode);
         std::filesystem::remove_all(TestFile_192, sErrorCode);
         std::filesystem::remove_all(TestFile_256, sErrorCode);
+        std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
     }
 };
 
@@ -1284,6 +1292,201 @@ BOOST_AUTO_TEST_CASE(test_case_008)
 
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  ENCRYPTION_HEADER_VALIDATION_TESTS
+// ======================================================================
+
+// ======================================================================
+#ifdef PERSISTENT_QUEUE_ATOMICITY_TESTS
+BOOST_AUTO_TEST_SUITE(PersistentQueue_Atomicity_test_suite);
+
+namespace
+{
+using AtomicityQueue_t = PersistentQueue<TestData,
+                                         Serializer,
+                                         Deserializer,
+                                         PersistentQueueLimits::RocksDBMaxRawDataSize,
+                                         PersistentQueueLimits::RecomendedAlignment>;
+
+constexpr std::size_t TestArraySize = sizeof(TestArray) / sizeof(TestArray[0]);
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_case_001)
+{
+    //
+    // Values, HEAD and TAIL are written atomically, so after a close/reopen
+    // the queue size, order and append position must be preserved
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+
+        for (const auto& sValue: TestArray) {
+            BOOST_REQUIRE(sQueue.enqueue(sValue) == true);
+        }
+    }
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE_EQUAL(sQueue.size(), TestArraySize);
+
+        TestData sValue;
+        for (std::size_t sIdx = 0; sIdx < 5; sIdx++) {
+            BOOST_REQUIRE(sQueue.get(sValue) == true);
+            BOOST_REQUIRE(sValue.field1_ == TestArray[sIdx].field1_);
+            BOOST_REQUIRE(sQueue.pop() == true);
+        }
+
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == true);
+    }
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE_EQUAL(sQueue.size(), TestArraySize - 5 + 2);
+
+        TestData sValue;
+        for (std::size_t sIdx = 5; sIdx < TestArraySize; sIdx++) {
+            BOOST_REQUIRE(sQueue.get(sValue) == true);
+            BOOST_REQUIRE(sValue.field1_ == TestArray[sIdx].field1_);
+            BOOST_REQUIRE(sQueue.pop() == true);
+        }
+
+        for (std::size_t sIdx = 0; sIdx < 2; sIdx++) {
+            BOOST_REQUIRE(sQueue.get(sValue) == true);
+            BOOST_REQUIRE(sValue.field1_ == TestArray[sIdx].field1_);
+            BOOST_REQUIRE(sQueue.pop() == true);
+        }
+
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_002)
+{
+    //
+    // `pop()` deletes the value and updates HEAD atomically, so after a reopen
+    // the next element is the one that was behind the popped one
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == true);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[2]) == true);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sValue.field1_ == TestArray[0].field1_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+    }
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE_EQUAL(sQueue.size(), 2);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sValue.field1_ == TestArray[1].field1_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sValue.field1_ == TestArray[2].field1_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_003)
+{
+    //
+    // A fully drained queue can be reused after a reopen (HEAD == TAIL)
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sQueue.pop() == true);
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.empty() == true);
+        BOOST_REQUIRE_EQUAL(sQueue.size(), 0);
+
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == true);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sValue.field1_ == TestArray[1].field1_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_004)
+{
+    //
+    // A malformed counter (wrong size) must be rejected instead of being
+    // reinterpreted as a raw integer
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+    }
+
+    {
+        rocksdb::Options sOptions;
+        sOptions.create_if_missing = false;
+        std::unique_ptr<rocksdb::DB> sDB;
+
+        auto sStatus = rocksdb::DB::Open(sOptions, TestFile_Atomicity, &sDB);
+        BOOST_REQUIRE(sStatus.ok());
+
+        rocksdb::WriteOptions sWriteOptions;
+        sWriteOptions.sync = true;
+        sStatus = sDB->Put(sWriteOptions, "meta:HEAD", "xx");
+        BOOST_REQUIRE(sStatus.ok());
+    }
+
+    const auto sTryOpen = [&sEmptyKey]() {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        (void)sQueue;
+    };
+
+    BOOST_REQUIRE_THROW(sTryOpen(), std::runtime_error);
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_SUITE_END();
+#endif //  PERSISTENT_QUEUE_ATOMICITY_TESTS
 // ======================================================================
 
 BOOST_AUTO_TEST_SUITE(fake_test_suite);

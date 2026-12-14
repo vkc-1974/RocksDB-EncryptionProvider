@@ -6,10 +6,12 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <cstdint>
 #include <stdexcept>
 #include <filesystem>
 #include <spdlog/spdlog.h>
 #include <rocksdb/db.h>
+#include <rocksdb/write_batch.h>
 #include "AES_CTR_EncryptionProvider.h"
 
 /**
@@ -109,10 +111,17 @@ concept ValidDeserializer = requires(D aD,
  * successfully processed.
  *
  * @par Persistence
- * Every write (`enqueue()`, `pop()`, counter updates) is performed with
- * `WriteOptions::sync = true`, so an acknowledged operation survives a crash.
- * This costs throughput but keeps the FIFO state consistent. The destructor
- * flushes the database and synchronises the WAL.
+ * Every operation is applied as a single `rocksdb::WriteBatch` with
+ * `WriteOptions::sync = true`: `enqueue()` writes the value and both counters
+ * atomically, `pop()` deletes the value and updates `HEAD` atomically. A crash
+ * therefore cannot leave an element outside the counter range or a counter
+ * pointing to a missing key. This costs throughput but keeps the FIFO state
+ * consistent. The destructor flushes the database and synchronises the WAL.
+ *
+ * @par Counter format
+ * `HEAD` and `TAIL` are stored as fixed-size 8-byte big-endian values, so the
+ * on-disk representation does not depend on the platform. A counter with an
+ * unexpected size is rejected as corruption.
  *
  * @par Encryption
  * If a non-empty master key is passed to the constructor, the RocksDB
@@ -247,8 +256,11 @@ public:
     /**
      * @brief Appends an element to the tail of the queue.
      *
-     * Serializes @p aValue and stores it with a synchronous write, then
-     * persists the incremented `TAIL` counter.
+     * Serializes @p aValue and stores it together with the incremented `TAIL`
+     * counter in a single synchronous `WriteBatch`. The value and both
+     * counters therefore become visible atomically: a crash can never leave an
+     * element outside the counter range or a counter pointing to a missing
+     * element.
      *
      * @param[in] aValue Element to enqueue.
      *
@@ -259,9 +271,8 @@ public:
      */
     bool enqueue(const Value_t& aValue)
     {
-        std::size_t sBufferSize = QueueMaxElementSize;
         Serializer_t sSerializer{};
-        sBufferSize = QueueMaxElementSize;
+        std::size_t sBufferSize = QueueMaxElementSize;
         std::unique_ptr<char[]> sResult = sSerializer(aValue,
                                                       DataAlignment,
                                                       sBufferSize);
@@ -277,20 +288,26 @@ public:
         // Represent serialized reprezentation of `Value_t` data structure into `std::string`
         const std::string sStrValue(sResult.get(), sBufferSize);
         //
-        // Using of `sync` write property set up to be sure FIFO queue is persistent
-        // (well it can impact the performance but everything has its prise)
+        // Note: the value and both counters are written in a single batch, so
+        //       the queue state stays consistent even if the process crashes
+        //       between WAL records. `sync` guarantees durability.
+        const Key_t sNewTail = tail_ + 1;
+        rocksdb::WriteBatch sBatch;
+        sBatch.Put(sStrKey, sStrValue);
+        sBatch.Put(HeadCounterKey, encodeCounter(head_));
+        sBatch.Put(TailCounterKey, encodeCounter(sNewTail));
+
         rocksdb::WriteOptions sOptions;
         sOptions.sync = true;
-        auto sStatus = db_->Put(sOptions, sStrKey, sStrValue);
+        auto sStatus = db_->Write(sOptions, &sBatch);
         if (!sStatus.ok()) {
-            spdlog::critical("[{:s}] rocksdb::DB::Put(\"{:s}\") failed due to the issue [{:s}]",
+            spdlog::critical("[{:s}] rocksdb::DB::Write(\"{:s}\") failed due to the issue [{:s}]",
                              __FUNCTION__,
                              sStrKey,
                              sStatus.ToString());
             return false;
         }
-        ++tail_;
-        saveCounters();
+        tail_ = sNewTail;
         return true;
     }
 
@@ -345,10 +362,12 @@ public:
     /**
      * @brief Removes the element at the head of the queue.
      *
-     * Deletes the head element and persists the incremented `HEAD` counter.
+     * Deletes the head element and persists the incremented `HEAD` counter in
+     * a single synchronous `WriteBatch`, so a crash cannot leave the counter
+     * pointing to an already deleted key.
      *
      * @return `true` on success (including the case of an empty queue), `false`
-     *         if the RocksDB delete failed.
+     *         if the RocksDB write failed.
      */
     bool pop()
     {
@@ -358,17 +377,24 @@ public:
         //
         // Represent integral key value as `std::string`
         const std::string sStrKey = makeKey(head_);
-        auto sStatus = db_->Delete(rocksdb::WriteOptions(), sStrKey);
+        const Key_t sNewHead = head_ + 1;
+
+        rocksdb::WriteBatch sBatch;
+        sBatch.Delete(sStrKey);
+        sBatch.Put(HeadCounterKey, encodeCounter(sNewHead));
+
+        rocksdb::WriteOptions sOptions;
+        sOptions.sync = true;
+        auto sStatus = db_->Write(sOptions, &sBatch);
         if (!sStatus.ok()) {
-            spdlog::critical("[{:s}] rocksdb::DB::Delete(\"{:s}\") failed due to the issue [{:s}]",
+            spdlog::critical("[{:s}] rocksdb::DB::Write(\"{:s}\") failed due to the issue [{:s}]",
                              __FUNCTION__,
                              sStrKey,
                              sStatus.ToString());
             return false;
         }
 
-        ++head_;
-        saveCounters();
+        head_ = sNewHead;
         return true;
     }
 
@@ -413,27 +439,67 @@ private:
     }
 
     /**
-     * @brief Persists the `HEAD` and `TAIL` counters (synchronous writes).
+     * @brief Encodes a counter as an 8-byte big-endian string.
      *
-     * @throws std::runtime_error if any of the writes fails.
+     * @param[in] aValue Counter value.
+     *
+     * @return Fixed-size string with the big-endian representation.
+     */
+    static std::string encodeCounter(const Key_t aValue)
+    {
+        std::string sResult(sizeof(Key_t), '\0');
+
+        for (std::size_t sIdx = 0; sIdx < sizeof(Key_t); ++sIdx) {
+            const std::size_t sShift = 8 * (sizeof(Key_t) - 1 - sIdx);
+            sResult[sIdx] = static_cast<char>((aValue >> sShift) & 0xFF);
+        }
+
+        return sResult;
+    }
+
+    /**
+     * @brief Decodes a counter from its 8-byte big-endian representation.
+     *
+     * @param[in]  aData  Stored counter bytes.
+     * @param[out] aValue Decoded counter; untouched on failure.
+     *
+     * @return `true` if @p aData has the expected size, `false` otherwise.
+     */
+    static bool decodeCounter(const std::string& aData, Key_t& aValue)
+    {
+        if (aData.size() != sizeof(Key_t)) {
+            return false;
+        }
+
+        Key_t sValue = 0;
+        for (const char sChar: aData) {
+            sValue = (sValue << 8) | static_cast<unsigned char>(sChar);
+        }
+        aValue = sValue;
+
+        return true;
+    }
+
+    /**
+     * @brief Persists the `HEAD` and `TAIL` counters atomically.
+     *
+     * Used to create the counters for a fresh database (the constructor).
+     *
+     * @throws std::runtime_error if the write fails.
      */
     void saveCounters() const
     {
+        rocksdb::WriteBatch sBatch;
+        sBatch.Put(HeadCounterKey, encodeCounter(head_));
+        sBatch.Put(TailCounterKey, encodeCounter(tail_));
+
         rocksdb::WriteOptions sOptions;
         sOptions.sync = true;
-        const std::string sStrHead(reinterpret_cast<const char*>(&head_), sizeof(head_));
-        const std::string sStrTail(reinterpret_cast<const char*>(&tail_), sizeof(tail_));
-        auto sStatus = db_->Put(sOptions, HeadCounterKey, sStrHead);
+        auto sStatus = db_->Write(sOptions, &sBatch);
         if (!sStatus.ok()) {
-            throw std::runtime_error(std::format("{0:s} rocksdb::DB::Put(\"{1:s}\") failed due to the issue [{2:s}]",
+            throw std::runtime_error(std::format("{0:s} rocksdb::DB::Write(\"{1:s}\"/\"{2:s}\") failed due to the issue [{3:s}]",
                                                  __FUNCTION__,
                                                  HeadCounterKey,
-                                                 sStatus.ToString()));
-        }
-        sStatus = db_->Put(sOptions, TailCounterKey, sStrTail);
-        if (!sStatus.ok()) {
-            throw std::runtime_error(std::format("{0:s} rocksdb::DB::Put(\"{1:s}\") failed due to the issue [{2:s}]",
-                                                 __FUNCTION__,
                                                  TailCounterKey,
                                                  sStatus.ToString()));
         }
@@ -443,14 +509,12 @@ private:
      * @brief Loads the `HEAD` and `TAIL` counters from RocksDB.
      *
      * Missing counters (a fresh database) are ignored, leaving the current
-     * values in place.
+     * values in place. Counters are decoded from a fixed-size big-endian
+     * representation, so the on-disk format does not depend on the platform
+     * endianness.
      *
      * @throws std::runtime_error if a read fails with an error other than
-     *         "not found".
-     *
-     * @warning The counters are read with a raw `reinterpret_cast`, so the
-     *          on-disk representation is platform-native (endianness and
-     *          `uint64_t` width).
+     *         "not found", or if a stored counter has an unexpected size.
      */
     void loadCounters()
     {
@@ -465,8 +529,12 @@ private:
                                                      HeadCounterKey,
                                                      sStatus.ToString()));
             }
-        } else {
-            head_ = *reinterpret_cast<Key_t*>(sStrHead.data());
+        } else if (!decodeCounter(sStrHead, head_)) {
+            throw std::runtime_error(std::format("{0:s} malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
+                                                 __FUNCTION__,
+                                                 HeadCounterKey,
+                                                 sizeof(Key_t),
+                                                 sStrHead.size()));
         }
 
         sStatus = db_->Get(rocksdb::ReadOptions(), TailCounterKey, &sStrTail);
@@ -477,8 +545,12 @@ private:
                                                      TailCounterKey,
                                                      sStatus.ToString()));
             }
-        } else {
-            tail_ = *reinterpret_cast<Key_t*>(sStrTail.data());
+        } else if (!decodeCounter(sStrTail, tail_)) {
+            throw std::runtime_error(std::format("{0:s} malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
+                                                 __FUNCTION__,
+                                                 TailCounterKey,
+                                                 sizeof(Key_t),
+                                                 sStrTail.size()));
         }
     }
 
