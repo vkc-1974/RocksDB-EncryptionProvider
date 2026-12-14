@@ -87,7 +87,8 @@ public:
         sOptions.create_if_missing = true;
 
         if (!aKey.empty()) {
-            if (ROCKSDB_NAMESPACE::AESBlob::ValidateKeyLength(aKey.getLength()) == false) {
+            if (ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.getLength(),
+                                                           ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key) == false) {
                 throw std::runtime_error(std::format("{0:s} Unexpected/unsupported key length, "
                                                      "[{1:d}] is passed but",
                                                      __FUNCTION__,

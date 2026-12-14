@@ -4,6 +4,10 @@
 #include <string>
 #include <array>
 #include <cstdlib>
+#include <cstring>
+#include <algorithm>
+#include <format>
+#include <stdexcept>
 #include <rocksdb/env_encryption.h>
 #include <rocksdb/status.h>
 #include <openssl/evp.h>
@@ -15,54 +19,94 @@ class AESBlob
 {
 public:
     //
-    // Note: AES algorithm supports the blocks/keys of
-    //       following sizes:
+    // Note: AES algorithm supports the keys of following sizes:
     //       * 16 bytes / 128 bits
     //       * 24 bytes / 192 bits
     //       * 32 bytes / 256 bits
-    //       Thus `length_` below can be 16/24/32
+    //       Thus `length_` below can be 16/24/32 for a key blob
     //
-    // Note: AES algorithm supports Initialization Vectors (IV) of
-    //       following sizes:
-    //       * 12 bytes /  96 bits
-    //       * 16 bytes / 128 bits
-    //       Thus `length_` below can be 16/24/32
+    // Note: in this project the IV is the 128-bit initial CTR counter block
+    //       (see AES_CTR_CipherStream), thus only `AESMaxIVLength` (16 bytes)
+    //       is supported for an IV blob; 96-bit (12 bytes) IVs are not
+    //       supported
+    //
     static constexpr std::size_t AESMaxBlobSize = 32;
     static constexpr std::size_t AESMaxIVLength = 16;
 
     using AESBlobBody_t = std::array<unsigned char, AESMaxBlobSize>;
 
-    static bool ValidateKeyLength(const std::size_t aKeyLength)
+    //
+    // Note: describes the intended usage of a blob; keys and IVs have
+    //       different sets of supported lengths
+    enum class BlobUsage: int
     {
-        return (aKeyLength == 16 || aKeyLength == 24 || aKeyLength == 32);
+        Key = 0,
+        IV = 1
+    };
+
+    static bool ValidateLength(const std::size_t aLength,
+                               const BlobUsage aUsage)
+    {
+        switch (aUsage)
+        {
+        case BlobUsage::Key:
+            return (aLength == 16 || aLength == 24 || aLength == 32);
+        case BlobUsage::IV:
+            return (aLength == AESMaxIVLength);
+        }
+
+        return false;
     }
 
-    static bool ValidateVILength(const std::size_t aVILength)
+    //
+    // Note: non-throwing construction; returns `false` if the length passed is
+    //       not supported for the usage requested (and leaves `aResult`
+    //       untouched in this case)
+    static bool TryCreate(const void* aData,
+                          const std::size_t aLength,
+                          const BlobUsage aUsage,
+                          AESBlob& aResult)
     {
-        return (aVILength == 12 || aVILength == 16);
+        if (aData == nullptr) {
+            return false;
+        }
+
+        if (ValidateLength(aLength, aUsage) == false) {
+            return false;
+        }
+
+        const unsigned char* sData = static_cast<const unsigned char*>(aData);
+
+        std::copy(sData, sData + aLength, aResult.body_.begin());
+        std::fill(aResult.body_.begin() + aLength, aResult.body_.end(), 0);
+        aResult.length_ = aLength;
+
+        return true;
+    }
+
+    //
+    // Note: non-throwing construction of a blob with any supported usage
+    //       (the blob itself does not carry the usage information)
+    static bool TryCreate(const void* aData,
+                          const std::size_t aLength,
+                          AESBlob& aResult)
+    {
+        return TryCreate(aData, aLength, BlobUsage::Key, aResult) ||
+               TryCreate(aData, aLength, BlobUsage::IV, aResult);
     }
 
     inline AESBlob(const std::string& aStrValue)
     {
-        const unsigned char* sData = reinterpret_cast<const unsigned char*>(aStrValue.data());
-        const std::size_t sDataLength = aStrValue.size();
-
-        if (ValidateKeyLength(sDataLength) || ValidateVILength(sDataLength)) {
-            std::copy(aStrValue.cbegin(), aStrValue.cend(), body_.begin());
-            length_ = sDataLength;
-        } else {
+        if (TryCreate(aStrValue.data(), aStrValue.size(), *this) == false) {
             throw std::runtime_error(std::format("[{0:s}] improper/unsupported blob length [{1:d}]",
                                                  __FUNCTION__,
-                                                 sDataLength));
+                                                 aStrValue.size()));
         }
     }
 
     inline AESBlob(const AESBlobBody_t& aData, const std::size_t aDataLength)
     {
-        if (ValidateKeyLength(aDataLength) || ValidateVILength(aDataLength)) {
-            std::copy(aData.cbegin(), aData.cend(), body_.begin());
-            length_ = aDataLength;
-        } else {
+        if (TryCreate(aData.data(), aDataLength, *this) == false) {
             throw std::runtime_error(std::format("[{0:s}] improper/unsupported blob length [{1:d}]",
                                                  __FUNCTION__,
                                                  aDataLength));
@@ -71,12 +115,7 @@ public:
 
     inline AESBlob(const unsigned char* aData, const std::size_t aDataLength)
     {
-        assert(aData != nullptr);
-
-        if (ValidateKeyLength(aDataLength) || ValidateVILength(aDataLength)) {
-            std::copy(aData, aData + aDataLength, body_.begin());
-            length_ = aDataLength;
-        } else {
+        if (TryCreate(aData, aDataLength, *this) == false) {
             throw std::runtime_error(std::format("[{0:s}] improper/unsupported blob length [{1:d}]",
                                                  __FUNCTION__,
                                                  aDataLength));
@@ -122,8 +161,8 @@ public:
 
 private:
 
-    AESBlobBody_t body_;
-    std::size_t length_;
+    AESBlobBody_t body_{};
+    std::size_t length_ = 0;
 };
 
 

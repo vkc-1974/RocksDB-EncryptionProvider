@@ -48,8 +48,12 @@ private:
 
     Status WriteEncryptionHeader(char* aPrefixBuf,
                                  const std::size_t aPrefixBufLength) const;
-    Status ReadEncryptionHeader(Slice& aPrefix,
+    Status ReadEncryptionHeader(const Slice& aPrefix,
                                 FileEncryptionInfo& aFileInfoData) const;
+    static Status ReadBlob(const char*& aPtr,
+                           std::size_t& aRemaining,
+                           const AESBlob::BlobUsage aUsage,
+                           AESBlob& aResult);
     Status NewAESCTRCipherStream(const FileEncryptionInfo& aFileInfo,
                                  AES_CTR_CipherStreamPtr_t& aResultStream) const;
     AESBlob key_;

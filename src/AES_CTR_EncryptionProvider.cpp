@@ -11,7 +11,7 @@ namespace ROCKSDB_NAMESPACE
 AES_CTR_EncryptionProvider::AES_CTR_EncryptionProvider(const AESBlob& aKey)
     : key_(aKey)
 {
-    if (AESBlob::ValidateKeyLength(key_.getLength()) == false) {
+    if (AESBlob::ValidateLength(key_.getLength(), AESBlob::BlobUsage::Key) == false) {
         throw std::runtime_error(std::format("[{0:s}] improper/unsupported key length [{1:d}]",
                                              __FUNCTION__,
                                              key_.getLength()));
@@ -158,6 +158,14 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
                   __FUNCTION__,
                   aPrefixBufLength);
 
+    if (aPrefixBuf == nullptr || aPrefixBufLength < EncryptionHeaderLength) {
+        return Status::InvalidArgument(std::format("[{0:s}] Invalid prefix buffer length [{1:d}], "
+                                                   "expected at least [{2:d}]",
+                                                   __FUNCTION__,
+                                                   aPrefixBufLength,
+                                                   EncryptionHeaderLength));
+    }
+
     char* sPtr = aPrefixBuf;
 
     //
@@ -193,8 +201,16 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
 
     //
     // * Generate a file IV
+    //
+    // Note: the IV is the 128-bit initial CTR counter block, thus exactly
+    //       `AESMaxIVLength` (16) bytes are generated and accepted by the
+    //       header
+    //
     AESBlob sFileIV;
     sStatus = GenerateFileKey(AESBlob::AESMaxIVLength, sFileIV);
+    if (!sStatus.ok()) {
+        return sStatus;
+    }
 
     //
     // * Write file IV (it is quite reliable to keep it in plain format)
@@ -207,55 +223,126 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
     std::memcpy(sPtr, sFileIV.getBlob().data(), sFileIV.getLength());
     sPtr += sFileIV.getLength();
 
-    std::memset(sPtr, 0, aPrefixBufLength - (sPtr - aPrefixBuf));
+    std::memset(sPtr, 0, EncryptionHeaderLength - static_cast<std::size_t>(sPtr - aPrefixBuf));
     return Status::OK();
 }
 
-Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(Slice& aPrefix,
-                                                        AES_CTR_EncryptionProvider::FileEncryptionInfo& aFileInfoData)const
+Status AES_CTR_EncryptionProvider::ReadBlob(const char*& aPtr,
+                                            std::size_t& aRemaining,
+                                            const AESBlob::BlobUsage aUsage,
+                                            AESBlob& aResult)
+{
+    const char* sBlobName = (aUsage == AESBlob::BlobUsage::Key) ? "key" : "IV";
+
+    if (aRemaining < sizeof(unsigned char)) {
+        return Status::Corruption(std::format("[{0:s}] Encryption header is truncated: "
+                                              "{1:s} length is missing",
+                                              __FUNCTION__,
+                                              sBlobName));
+    }
+
+    //
+    // Note: `char` may be signed thus it is converted via `unsigned char`
+    //       to avoid a negative/huge length value
+    const std::size_t sLength = static_cast<unsigned char>(*aPtr);
+    ++aPtr;
+    --aRemaining;
+
+    //
+    // Note: the IV slot keeps the 128-bit initial CTR counter block thus only
+    //       `AESMaxIVLength` (16) bytes are accepted
+    if (AESBlob::ValidateLength(sLength, aUsage) == false) {
+        return Status::Corruption(std::format("[{0:s}] Unsupported {1:s} length [{2:d}] "
+                                              "in encryption header",
+                                              __FUNCTION__,
+                                              sBlobName,
+                                              sLength));
+    }
+
+    if (sLength > aRemaining) {
+        return Status::Corruption(std::format("[{0:s}] {1:s} length [{2:d}] exceeds "
+                                              "the remaining header size [{3:d}]",
+                                              __FUNCTION__,
+                                              sBlobName,
+                                              sLength,
+                                              aRemaining));
+    }
+
+    if (AESBlob::TryCreate(aPtr, sLength, aUsage, aResult) == false) {
+        return Status::Corruption(std::format("[{0:s}] Failed to read {1:s} "
+                                              "from encryption header",
+                                              __FUNCTION__,
+                                              sBlobName));
+    }
+
+    aPtr += sLength;
+    aRemaining -= sLength;
+
+    return Status::OK();
+}
+
+Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(const Slice& aPrefix,
+                                                        AES_CTR_EncryptionProvider::FileEncryptionInfo& aFileInfoData) const
 {
     spdlog::debug("[{0:s}] Read Encryption Header, [{1:d}] length",
                   __FUNCTION__,
                   aPrefix.size());
-    //
-    // * Check the encryption header magic
-    if (!aPrefix.starts_with(EncryptionHeaderMagic)) {
-        return Status::Corruption("Invalid encryption header");
+
+    if (aPrefix.size() < EncryptionHeaderLength) {
+        return Status::Corruption(std::format("[{0:s}] Encryption header is truncated, "
+                                              "expected at least [{1:d}] bytes but got [{2:d}]",
+                                              __FUNCTION__,
+                                              EncryptionHeaderLength,
+                                              aPrefix.size()));
     }
 
-    const char* sPtr = aPrefix.data();
-    sPtr += EncryptionHeaderMagicLength;
+    //
+    // * Check the encryption header magic
+    if (aPrefix.starts_with(Slice(EncryptionHeaderMagic,
+                                  EncryptionHeaderMagicLength)) == false) {
+        return Status::Corruption(std::format("[{0:s}] Invalid encryption header magic",
+                                              __FUNCTION__));
+    }
+
+    const char* sPtr = aPrefix.data() + EncryptionHeaderMagicLength;
+    std::size_t sRemaining = EncryptionHeaderLength - EncryptionHeaderMagicLength;
 
     //
     // * Read encrypted file key
-    //
-    // Note: just a hack: as key/iv length is smaller than 255 thus
-    // blob length is saved as `unsigned char` to avoid possible
-    // endianness problems
-    const size_t sKeySize = *sPtr;
-    sPtr += sizeof(unsigned char);
-    const char* sFileKeyEncrypted = sPtr;
-    aFileInfoData.key_ = std::move(AESBlob(std::string(sFileKeyEncrypted, sKeySize)));
-
-    //
-    // Decrypt file key extracted
-    Status sStatus = DecryptFileKey(aFileInfoData.key_);
+    AESBlob sFileKey;
+    Status sStatus = ReadBlob(sPtr, sRemaining, AESBlob::BlobUsage::Key, sFileKey);
     if (!sStatus.ok()) {
         return sStatus;
     }
 
-    sPtr += aFileInfoData.key_.getLength();
+    //
+    // * Read file IV
+    AESBlob sFileIV;
+    sStatus = ReadBlob(sPtr, sRemaining, AESBlob::BlobUsage::IV, sFileIV);
+    if (!sStatus.ok()) {
+        return sStatus;
+    }
 
     //
-    // Read file IV
+    // * The rest of the header is expected to be zeroed
+    if (std::all_of(sPtr,
+                    sPtr + sRemaining,
+                    [](const char aValue) { return aValue == 0; }) == false) {
+        return Status::Corruption(std::format("[{0:s}] Unexpected non-zero data "
+                                              "in encryption header padding",
+                                              __FUNCTION__));
+    }
+
     //
-    // Note: just a hack: as key/iv length is smaller than 255 thus
-    // blob length is saved as `unsigned char` to avoid possible
-    // endianness problems
-    const size_t sIVSize = *sPtr;
-    sPtr += sizeof(unsigned char);
-    const char* sFileIV = sPtr;
-    aFileInfoData.iv_ = std::move(AESBlob(std::string(sPtr, sIVSize)));
+    // Decrypt file key extracted; note it is done after the whole header
+    // is successfully parsed thus the output value is not modified on failure
+    sStatus = DecryptFileKey(sFileKey);
+    if (!sStatus.ok()) {
+        return sStatus;
+    }
+
+    aFileInfoData.key_ = std::move(sFileKey);
+    aFileInfoData.iv_ = std::move(sFileIV);
 
     return Status::OK();
 }

@@ -23,6 +23,7 @@
 #undef SIMPLE_PERSISTENT_QUEUE_TESTS
 #undef CYCLIC_SIMPLE_PERSISTENT_QUEUE_TESTS
 #undef CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS
+#undef ENCRYPTION_HEADER_VALIDATION_TESTS
 
 
 /* Ok */
@@ -39,6 +40,8 @@
 #define CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS
 /* Ok, Memory leak is due to RocksDB singletone */
 #define CYCLIC_REOPEN_ENCRYPTED_PERSISTENT_QUEUE_TESTS
+/* Ok */
+#define ENCRYPTION_HEADER_VALIDATION_TESTS
 
 namespace
 {
@@ -131,8 +134,10 @@ void doBlockEncryptDecryptTest(const std::size_t aDataSize,
                                const std::string& aKey,
                                const std::string& aIV)
 {
-    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateKeyLength(aKey.size()) == true);
-    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateVILength(aIV.size()) == true);
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.size(),
+                                                            ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key) == true);
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aIV.size(),
+                                                            ROCKSDB_NAMESPACE::AESBlob::BlobUsage::IV) == true);
 
     ROCKSDB_NAMESPACE::AESBlob sKey;
     ROCKSDB_NAMESPACE::AESBlob sIV;
@@ -201,8 +206,10 @@ void doStreamEncryptDecryptTest(const std::string& aStreamName,
                                 const std::string& aKey,
                                 const std::string& aIV)
 {
-    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateKeyLength(aKey.size()) == true);
-    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateVILength(aIV.size()) == true);
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.size(),
+                                                            ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key) == true);
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aIV.size(),
+                                                            ROCKSDB_NAMESPACE::AESBlob::BlobUsage::IV) == true);
 
     //
     // Create and populate test plain data buffer
@@ -497,6 +504,53 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 }
 #endif //  CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS || CYCLIC_REOPEN_ENCRYPTED_PERSISTENT_QUEUE_TESTS
 
+#ifdef ENCRYPTION_HEADER_VALIDATION_TESTS
+//
+// Note: the values below mirror the on-disk encryption header layout
+//       (see AES_CTR_EncryptionProvider):
+//         * magic       - "Encrypted" (9 bytes)
+//         * key length  - 1 byte
+//         * file key    - 16/24/32 bytes
+//         * IV length   - 1 byte
+//         * file IV     - 16 bytes (for a 128-bit key)
+//         * zero padding up to 1024 bytes
+//
+constexpr std::size_t HeaderSize = 1024;
+constexpr std::size_t HeaderMagicLength = 9;
+constexpr std::size_t HeaderKeyLengthOffset = HeaderMagicLength;
+constexpr std::size_t HeaderKeyOffset = HeaderKeyLengthOffset + 1;
+constexpr std::size_t HeaderIVLengthOffset128 = HeaderKeyOffset + 16;
+constexpr std::size_t HeaderIVOffset128 = HeaderIVLengthOffset128 + 1;
+
+constexpr char HeaderTestFileName[] = "header_test_file";
+
+std::vector<char> MakeValidEncryptionHeader()
+{
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    std::vector<char> sHeader(HeaderSize, 0);
+
+    auto sStatus = sProvider.CreateNewPrefix(HeaderTestFileName,
+                                             sHeader.data(),
+                                             sHeader.size());
+    BOOST_REQUIRE(sStatus.ok());
+
+    return sHeader;
+}
+
+ROCKSDB_NAMESPACE::Status TryCreateCipherStream(const std::vector<char>& aHeader,
+                                                const std::size_t aSize)
+{
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    ROCKSDB_NAMESPACE::Slice sPrefix(aHeader.data(), aSize);
+    ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
+
+    return sProvider.CreateCipherStream(HeaderTestFileName,
+                                        ROCKSDB_NAMESPACE::EnvOptions(),
+                                        sPrefix,
+                                        &sStream);
+}
+#endif //  ENCRYPTION_HEADER_VALIDATION_TESTS
+
 class TestSuiteFixture_PersistentQueue
 {
 public:
@@ -767,6 +821,275 @@ BOOST_AUTO_TEST_CASE(test_case_003)
 
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  CYCLIC_REOPEN_ENCRYPTED_PERSISTENT_QUEUE_TESTS
+// ======================================================================
+
+// ======================================================================
+#ifdef ENCRYPTION_HEADER_VALIDATION_TESTS
+BOOST_AUTO_TEST_SUITE(Encryption_Header_Validation_test_suite);
+
+BOOST_AUTO_TEST_CASE(test_case_001)
+{
+    //
+    // A valid header is parsed successfully and the resulting cipher
+    // stream encrypts/decrypts data properly
+    //
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    const std::vector<char> sHeader = MakeValidEncryptionHeader();
+
+    BOOST_REQUIRE_EQUAL(sHeader.size(), HeaderSize);
+    BOOST_REQUIRE(std::memcmp(sHeader.data(), "Encrypted", HeaderMagicLength) == 0);
+    BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderKeyLengthOffset]), 16);
+    BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderIVLengthOffset128]), 16);
+
+    ROCKSDB_NAMESPACE::Slice sPrefix(sHeader.data(), sHeader.size());
+    ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
+
+    auto sStatus = sProvider.CreateCipherStream(HeaderTestFileName,
+                                                ROCKSDB_NAMESPACE::EnvOptions(),
+                                                sPrefix,
+                                                &sStream);
+    BOOST_REQUIRE(sStatus.ok());
+    BOOST_REQUIRE(sStream != nullptr);
+
+    std::vector<char> sPlainData(4096, 0);
+    for (std::size_t sIdx = 0; sIdx < sPlainData.size(); sIdx++) {
+        sPlainData[sIdx] = static_cast<char>('A' + (sIdx % 26));
+    }
+    std::vector<char> sEncryptedData = sPlainData;
+
+    BOOST_REQUIRE(sStream->Encrypt(0, sEncryptedData.data(), sEncryptedData.size()).ok());
+    BOOST_REQUIRE(std::memcmp(sEncryptedData.data(),
+                              sPlainData.data(),
+                              sPlainData.size()) != 0);
+
+    BOOST_REQUIRE(sStream->Decrypt(0, sEncryptedData.data(), sEncryptedData.size()).ok());
+    BOOST_REQUIRE(std::memcmp(sEncryptedData.data(),
+                              sPlainData.data(),
+                              sPlainData.size()) == 0);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_002)
+{
+    //
+    // Truncated headers must be rejected with `Corruption` (no exceptions,
+    // no out-of-bound reads)
+    //
+    const std::vector<char> sHeader = MakeValidEncryptionHeader();
+    const std::size_t sTruncatedSizes[] = { 0, 1, 8, 9, 10, 11, 26, 40, 58, 1023 };
+
+    for (const std::size_t sSize: sTruncatedSizes) {
+        const auto sStatus = TryCreateCipherStream(sHeader, sSize);
+        BOOST_REQUIRE_MESSAGE(sStatus.ok() == false,
+                              "header of [" << sSize << "] bytes must be rejected");
+        BOOST_REQUIRE(sStatus.IsCorruption());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_003)
+{
+    //
+    // Unsupported key lengths in the header must be rejected
+    // (note: 12 is a valid IV length but not a valid key length)
+    //
+    const unsigned char sKeyLengths[] = { 0, 1, 12, 20, 33, 255 };
+
+    for (const unsigned char sKeyLength: sKeyLengths) {
+        std::vector<char> sHeader = MakeValidEncryptionHeader();
+        sHeader[HeaderKeyLengthOffset] = static_cast<char>(sKeyLength);
+
+        const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+        BOOST_REQUIRE_MESSAGE(sStatus.ok() == false,
+                              "key length [" << static_cast<int>(sKeyLength)
+                                             << "] must be rejected");
+        BOOST_REQUIRE(sStatus.IsCorruption());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_004)
+{
+    //
+    // Only 16-byte IV is supported by the CTR cipher stream
+    //
+    const unsigned char sIVLengths[] = { 0, 1, 12, 15, 17, 32, 255 };
+
+    for (const unsigned char sIVLength: sIVLengths) {
+        std::vector<char> sHeader = MakeValidEncryptionHeader();
+        sHeader[HeaderIVLengthOffset128] = static_cast<char>(sIVLength);
+
+        const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+        BOOST_REQUIRE_MESSAGE(sStatus.ok() == false,
+                              "IV length [" << static_cast<int>(sIVLength)
+                                            << "] must be rejected");
+        BOOST_REQUIRE(sStatus.IsCorruption());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_005)
+{
+    //
+    // Non-zero data in the header padding indicates corruption
+    //
+    std::vector<char> sHeader = MakeValidEncryptionHeader();
+    sHeader.back() = 0x7F;
+
+    const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+    BOOST_REQUIRE(sStatus.ok() == false);
+    BOOST_REQUIRE(sStatus.IsCorruption());
+}
+
+BOOST_AUTO_TEST_CASE(test_case_006)
+{
+    //
+    // Random single-byte mutations of a valid header must never throw;
+    // the result is either a valid stream or a `Status` (regression test
+    // for "exceptions must not propagate out of the provider")
+    //
+    const std::vector<char> sValidHeader = MakeValidEncryptionHeader();
+    const unsigned char sMutationValues[] = { 0x00, 0x01, 0xFF };
+
+    for (std::size_t sOffset = 0; sOffset < sValidHeader.size(); sOffset++) {
+        for (const unsigned char sMutationValue: sMutationValues) {
+            std::vector<char> sHeader = sValidHeader;
+            sHeader[sOffset] = static_cast<char>(
+                static_cast<unsigned char>(sHeader[sOffset]) ^ sMutationValue);
+
+            ROCKSDB_NAMESPACE::Status sStatus;
+            try {
+                sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+            } catch (const std::exception& aException) {
+                BOOST_FAIL("exception escaped at header offset [" << sOffset
+                                                                  << "]: " << aException.what());
+            } catch (...) {
+                BOOST_FAIL("unknown exception escaped at header offset [" << sOffset << "]");
+            }
+
+            BOOST_REQUIRE_MESSAGE(sStatus.ok() || sStatus.IsCorruption() || sStatus.IsIOError(),
+                                  "unexpected status [" << sStatus.ToString()
+                                                        << "] at offset [" << sOffset << "]");
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_007)
+{
+    //
+    // `AESBlob::TryCreate` never throws and does not modify the destination
+    // blob on failure
+    //
+    const unsigned char sData[ROCKSDB_NAMESPACE::AESBlob::AESMaxBlobSize] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F
+    };
+
+    const std::size_t sSupportedLengths[] = { 16, 24, 32 };
+
+    for (const std::size_t sLength: sSupportedLengths) {
+        ROCKSDB_NAMESPACE::AESBlob sBlob;
+        BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(sData, sLength, sBlob) == true);
+        BOOST_REQUIRE_EQUAL(sBlob.getLength(), sLength);
+        BOOST_REQUIRE(std::equal(sData, sData + sLength, sBlob.getBlob().cbegin()));
+    }
+
+    ROCKSDB_NAMESPACE::AESBlob sExpectedBlob;
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(sData, 16, sExpectedBlob) == true);
+
+    const std::size_t sUnsupportedLengths[] = { 0, 1, 11, 12, 13, 15, 17, 20, 23, 25, 31, 33, 64 };
+
+    for (const std::size_t sLength: sUnsupportedLengths) {
+        ROCKSDB_NAMESPACE::AESBlob sBlob = sExpectedBlob;
+
+        BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(sData, sLength, sBlob) == false);
+        BOOST_REQUIRE_EQUAL(sBlob.getLength(), sExpectedBlob.getLength());
+        BOOST_REQUIRE(sBlob.getBlob() == sExpectedBlob.getBlob());
+    }
+
+    ROCKSDB_NAMESPACE::AESBlob sBlob = sExpectedBlob;
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(nullptr, 16, sBlob) == false);
+    BOOST_REQUIRE(sBlob.getBlob() == sExpectedBlob.getBlob());
+
+    //
+    // Usage-aware construction: an IV blob is always a 128-bit CTR counter,
+    // while a key blob can be 16/24/32 bytes
+    //
+    const std::size_t sUnsupportedIVLengths[] = { 0, 1, 12, 15, 17, 24, 32 };
+
+    for (const std::size_t sLength: sUnsupportedIVLengths) {
+        ROCKSDB_NAMESPACE::AESBlob sIVBlob = sExpectedBlob;
+
+        BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(
+                          sData,
+                          sLength,
+                          ROCKSDB_NAMESPACE::AESBlob::BlobUsage::IV,
+                          sIVBlob) == false);
+        BOOST_REQUIRE_EQUAL(sIVBlob.getLength(), sExpectedBlob.getLength());
+        BOOST_REQUIRE(sIVBlob.getBlob() == sExpectedBlob.getBlob());
+    }
+
+    for (const std::size_t sLength: sSupportedLengths) {
+        ROCKSDB_NAMESPACE::AESBlob sKeyBlob;
+        BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(
+                          sData,
+                          sLength,
+                          ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key,
+                          sKeyBlob) == true);
+        BOOST_REQUIRE_EQUAL(sKeyBlob.getLength(), sLength);
+    }
+
+    ROCKSDB_NAMESPACE::AESBlob sIVBlob;
+    BOOST_REQUIRE(ROCKSDB_NAMESPACE::AESBlob::TryCreate(
+                      sData,
+                      ROCKSDB_NAMESPACE::AESBlob::AESMaxIVLength,
+                      ROCKSDB_NAMESPACE::AESBlob::BlobUsage::IV,
+                      sIVBlob) == true);
+    BOOST_REQUIRE_EQUAL(sIVBlob.getLength(), ROCKSDB_NAMESPACE::AESBlob::AESMaxIVLength);
+
+    //
+    // Default-constructed blob is empty (no uninitialized state)
+    //
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyBlob;
+    BOOST_REQUIRE(sEmptyBlob.empty() == true);
+    BOOST_REQUIRE_EQUAL(sEmptyBlob.getLength(), 0);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_009)
+{
+    //
+    // `AESBlob::ValidateLength` matrix: keys are 16/24/32 bytes, an IV is
+    // exactly the 128-bit CTR counter block (16 bytes)
+    //
+    const std::size_t sLengths[] = { 0, 1, 11, 12, 15, 16, 17, 24, 32, 33 };
+
+    for (const std::size_t sLength: sLengths) {
+        const bool sIsValidKey = (sLength == 16 || sLength == 24 || sLength == 32);
+        const bool sIsValidIV = (sLength == 16);
+
+        BOOST_REQUIRE_EQUAL(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(
+                                sLength,
+                                ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key),
+                            sIsValidKey);
+        BOOST_REQUIRE_EQUAL(ROCKSDB_NAMESPACE::AESBlob::ValidateLength(
+                                sLength,
+                                ROCKSDB_NAMESPACE::AESBlob::BlobUsage::IV),
+                            sIsValidIV);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_008)
+{
+    //
+    // A prefix without the encryption magic is rejected as `Corruption`
+    //
+    std::vector<char> sHeader(HeaderSize, 0);
+    BOOST_REQUIRE(TryCreateCipherStream(sHeader, sHeader.size()).IsCorruption());
+
+    std::fill(sHeader.begin(), sHeader.end(), static_cast<char>(0xFF));
+    BOOST_REQUIRE(TryCreateCipherStream(sHeader, sHeader.size()).IsCorruption());
+}
+
+BOOST_AUTO_TEST_SUITE_END();
+#endif //  ENCRYPTION_HEADER_VALIDATION_TESTS
 // ======================================================================
 
 BOOST_AUTO_TEST_SUITE(fake_test_suite);
