@@ -1,4 +1,11 @@
+#include <algorithm>
 #include <bit>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <limits>
+#include <stdexcept>
 #include "BaseTypes.h"
 #include "AES_CTR_CipherStream.h"
 
@@ -11,6 +18,21 @@ AES_CTR_CipherStream::AES_CTR_CipherStream(const AESBlob& aKey,
       initialIVHigh_(GetBigEndian64(iv_.getBlob().data())),
       initialIVLow_(GetBigEndian64(iv_.getBlob().data() + sizeof(uint64_t)))
 {
+    //
+    // Note: `AESBlob` does not remember whether it holds a key or an IV, and
+    //       the cipher always reads 16 bytes as the counter block, so both
+    //       lengths are validated here
+    if (AESBlob::ValidateLength(key_.getLength(), AESBlob::BlobUsage::Key) == false) {
+        throw std::invalid_argument(std::format("[{0:s}] Unsupported key length [{1:d}]",
+                                                __FUNCTION__,
+                                                key_.getLength()));
+    }
+
+    if (AESBlob::ValidateLength(iv_.getLength(), AESBlob::BlobUsage::IV) == false) {
+        throw std::invalid_argument(std::format("[{0:s}] Unsupported IV length [{1:d}]",
+                                                __FUNCTION__,
+                                                iv_.getLength()));
+    }
 }
 
 size_t AES_CTR_CipherStream::BlockSize()
@@ -119,8 +141,16 @@ Status AES_CTR_CipherStream::Cipher(const AESBlob& aKey,
                                     const size_t aDataSize,
                                     const AES_CTR_CipherStream::EncryptType aEncryptType)
 {
-    ///// using EVP_CIPHER_CTX_ptr = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
-    ///// EVP_CIPHER_CTX_ptr sCtx(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+    if (aDataSize == 0) {
+        return Status::OK();
+    }
+
+    const EVP_CIPHER* sCipher = AESBlockCipher::GetEVPCipher(aKey);
+    if (sCipher == nullptr) {
+        return Status::InvalidArgument(std::format("[{0:s}] Unsupported key length [{1:d}]",
+                                                   __FUNCTION__,
+                                                   aKey.getLength()));
+    }
 
     AESBlockCipher::EVP_CIPHER_CTX_ptr sCtx = AESBlockCipher::CreateEVPCipherCtxPtr();
 
@@ -154,7 +184,7 @@ Status AES_CTR_CipherStream::Cipher(const AESBlob& aKey,
     PutBigEndian64(sIVLow, sIV + sizeof(uint64_t));
 
     if (EVP_CipherInit(sCtx.get(),
-                       GetEVPCipher(aKey),
+                       sCipher,
                        aKey.getBlob().data(),
                        sIV,
                        utils::underlying_value(aEncryptType)) != 1) {
@@ -172,7 +202,11 @@ Status AES_CTR_CipherStream::Cipher(const AESBlob& aKey,
     uint64_t sDataOffset = 0;
     size_t sRemainingDataSize = aDataSize;
     int sOutputSize = 0;
-    unsigned char sPartialBlock[sBlockSize];
+    //
+    // Note: the partial block buffer is zero-initialised because a partial
+    //       block only fills some of its bytes while the whole block is passed
+    //       to OpenSSL (CTR output for untouched bytes is simply discarded)
+    unsigned char sPartialBlock[sBlockSize] = {};
 
     //
     // In the following we assume `EVP_CipherUpdate` allows in and out buffer
@@ -215,31 +249,41 @@ Status AES_CTR_CipherStream::Cipher(const AESBlob& aKey,
     }
 
     //
-    // Handle full blocks in the middle.
+    // Handle full blocks in the middle. OpenSSL accepts an `int` length, so
+    // the data is processed in chunks which fit into `int` and keep block
+    // alignment (a buffer larger than `INT_MAX` is handled correctly).
     if (sRemainingDataSize >= sBlockSize) {
         size_t sActualDataSize = sRemainingDataSize - sRemainingDataSize % sBlockSize;
-        unsigned char* sFullBlocks = aData + sDataOffset;
+        constexpr std::size_t sMaxIntValue =
+            static_cast<std::size_t>(std::numeric_limits<int>::max());
+        constexpr std::size_t sMaxChunkSize = sMaxIntValue - (sMaxIntValue % sBlockSize);
 
-        if (EVP_CipherUpdate(sCtx.get(),
-                             sFullBlocks,
-                             &sOutputSize,
-                             sFullBlocks,
-                             static_cast<int>(sActualDataSize)) != 1) {
-            return Status::IOError(std::format("[{0:s}] Crypter failed at offset [{1:d}]",
-                                               __FUNCTION__,
-                                               aFileOffset + sDataOffset));
+        while (sActualDataSize > 0) {
+            const std::size_t sChunkSize = std::min(sActualDataSize, sMaxChunkSize);
+            unsigned char* sFullBlocks = aData + sDataOffset;
+
+            if (EVP_CipherUpdate(sCtx.get(),
+                                 sFullBlocks,
+                                 &sOutputSize,
+                                 sFullBlocks,
+                                 static_cast<int>(sChunkSize)) != 1) {
+                return Status::IOError(std::format("[{0:s}] Crypter failed at offset [{1:d}]",
+                                                   __FUNCTION__,
+                                                   aFileOffset + sDataOffset));
+            }
+
+            if (sOutputSize < 0 || static_cast<std::size_t>(sOutputSize) != sChunkSize) {
+                return Status::IOError(std::format("[{0:s}] Unexpected crypter output size, "
+                                                   "expected [{1:d}] vs actual [{2:d}]",
+                                                   __FUNCTION__,
+                                                   sChunkSize,
+                                                   sOutputSize));
+            }
+
+            sDataOffset += sChunkSize;
+            sRemainingDataSize -= sChunkSize;
+            sActualDataSize -= sChunkSize;
         }
-
-        if (sOutputSize != static_cast<int>(sActualDataSize)) {
-            return Status::IOError(std::format("[{0:s}] Unexpected crypter output size, "
-                                               "expected [{1:d}] vs actual [{2:d}]",
-                                               __FUNCTION__,
-                                               sActualDataSize,
-                                               sOutputSize));
-        }
-
-        sDataOffset += sActualDataSize;
-        sRemainingDataSize -= sActualDataSize;
     }
 
     //
@@ -286,21 +330,6 @@ Status AES_CTR_CipherStream::Cipher(const AESBlob& aKey,
     // last block cipher. Reference to the implement of `EVP_CipherFinal_ex`:
     // https://github.com/openssl/openssl/blob/OpenSSL_1_1_1-stable/crypto/evp/evp_enc.c#L219
     return Status::OK();
-}
-
-const EVP_CIPHER* AES_CTR_CipherStream::GetEVPCipher(const AESBlob& aKey)
-{
-    switch (aKey.getLength())
-    {
-    case 16:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_128_ctr());
-    case 24:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_192_ctr());
-    case 32:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_256_ctr());
-    }
-
-    return nullptr;
 }
 
 Status AES_CTR_CipherStream::Cipher(const uint64_t aFileOffset,

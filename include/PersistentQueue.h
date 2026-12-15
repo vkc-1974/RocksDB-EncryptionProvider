@@ -98,17 +98,25 @@ concept ValidDeserializer = requires(D aD,
  * Typical consumer loop:
  * @code
  * T sValue;
- * while (sQueue.get(sValue)) {
+ * while (true) {
+ *     const auto sResult = sQueue.fetch(sValue);
+ *     if (sResult == Queue_t::FetchResult::Empty) {
+ *         break;
+ *     }
+ *     if (sResult == Queue_t::FetchResult::Error) {
+ *         // log and abort: retrying `fetch()` would just fail again
+ *         break;
+ *     }
  *     process(sValue);
  *     sQueue.pop();
  * }
  * @endcode
  *
  * @par Delivery semantics
- * `get()` does **not** remove the element, `pop()` does. If the process dies
- * between the two calls the element is delivered again after restart (at
- * least once delivery). `pop()` must only be called after the element is
- * successfully processed.
+ * `fetch()`/`get()` do **not** remove the element, `pop()` does. If the
+ * process dies between the two calls the element is delivered again after
+ * restart (at least once delivery). `pop()` must only be called after the
+ * element is successfully processed.
  *
  * @par Persistence
  * Every operation is applied as a single `rocksdb::WriteBatch` with
@@ -156,6 +164,20 @@ public:
 
     /// @brief Type of the FIFO position counters.
     using Key_t = std::uint64_t;
+
+    /**
+     * @brief Outcome of a non-destructive queue read (`fetch()`/`get()`).
+     *
+     * The distinction between an empty queue and a failed read/deserialization
+     * lets a consumer stop on `Empty` and report/handle `Error` instead of
+     * spinning forever on a corrupted element.
+     */
+    enum class FetchResult: int
+    {
+        Ok = 0,      /**< The head element was read and deserialized. */
+        Empty = 1,   /**< There are no elements in the queue. */
+        Error = 2    /**< The queue is closed, the RocksDB read failed or the stored value is malformed. */
+    };
 
     /// @brief Maximum serialized element size (`MaxRawDataSize`).
     static constexpr std::size_t QueueMaxElementSize = MaxRawDataSize;
@@ -361,24 +383,30 @@ public:
     /**
      * @brief Reads (but does not remove) the element at the head of the queue.
      *
-     * @param[out] aValue Receives the deserialized head element.
+     * Unlike `get()`, the result distinguishes an empty queue (`Empty`) from
+     * a failure (`Error`: closed queue, RocksDB read failure or malformed
+     * stored value). A consumer must not retry `fetch()` on the same element
+     * after `Error`: the outcome would not change.
      *
-     * @return `true` on success, `false` if the queue is empty, the RocksDB
-     *         read failed or the stored value cannot be deserialized.
+     * @param[out] aValue Receives the deserialized head element on `Ok`.
+     *
+     * @return `FetchResult::Ok` on success, `FetchResult::Empty` if the queue
+     *         is empty, `FetchResult::Error` on a closed queue, a RocksDB read
+     *         failure or a deserialization failure (logged with spdlog).
      *
      * @note The element stays in the queue until `pop()` is called; see the
      *       class-level note on at-least-once delivery.
      */
-    bool get(Value_t& aValue)
+    FetchResult fetch(Value_t& aValue)
     {
         if (!db_) {
             spdlog::critical("[{:s}] The queue is closed",
                              __FUNCTION__);
-            return false;
+            return FetchResult::Error;
         }
 
         if (empty()) {
-            return false;
+            return FetchResult::Empty;
         }
         //
         // Represent integral key value as `std::string`
@@ -392,7 +420,7 @@ public:
                              __FUNCTION__,
                              sStrKey,
                              sStatus.ToString());
-            return false;
+            return FetchResult::Error;
         }
         //
         // Translate the value from `std::string` into binary format
@@ -407,9 +435,29 @@ public:
                           aValue) == false) {
             spdlog::critical("[{0:s}] Deserializer failed",
                              __FUNCTION__);
-            return false;
+            return FetchResult::Error;
         }
-        return true;
+        return FetchResult::Ok;
+    }
+
+    /**
+     * @brief Reads (but does not remove) the element at the head of the queue.
+     *
+     * Compatibility wrapper around `fetch()`: returns `true` only for
+     * `FetchResult::Ok`. Use `fetch()` when an empty queue must be
+     * distinguished from a read/deserialization error.
+     *
+     * @param[out] aValue Receives the deserialized head element.
+     *
+     * @return `true` on success, `false` if the queue is empty, the RocksDB
+     *         read failed or the stored value cannot be deserialized.
+     *
+     * @note The element stays in the queue until `pop()` is called; see the
+     *       class-level note on at-least-once delivery.
+     */
+    bool get(Value_t& aValue)
+    {
+        return fetch(aValue) == FetchResult::Ok;
     }
 
     /**

@@ -54,6 +54,10 @@ public:
      * @param[in] aIV  Initial counter block, exactly `AESBlob::AESMaxIVLength`
      *                 (16) bytes.
      *
+     * @throws std::invalid_argument if the key length is not 16/24/32 bytes or
+     *         the IV length is not 16 bytes (a blob is not bound to its usage,
+     *         so e.g. a 24-byte key passed as IV is rejected here).
+     *
      * @note The IV is interpreted as a 128-bit big-endian counter: the first
      *       8 bytes are the high half, the next 8 bytes are the low half.
      */
@@ -178,8 +182,12 @@ private:
      * @param[in]     aDataSize       Number of bytes in @p aData.
      * @param[in]     aEncryptType    Operation direction.
      *
-     * @return `Status::OK()` on success, an error `Status` on OpenSSL failure
+     * @return `Status::OK()` on success, `Status::InvalidArgument()` for an
+     *         unsupported key length, or an error `Status` on OpenSSL failure
      *         or an unexpected output size.
+     *
+     * @note Full blocks are processed in chunks that fit into OpenSSL's `int`
+     *       length parameter, so buffers larger than `INT_MAX` are supported.
      */
     static Status Cipher(const AESBlob& aKey,
                          const uint64_t aInitialIVHigh,
@@ -188,16 +196,6 @@ private:
                          unsigned char* aData,
                          const size_t aDataSize,
                          const EncryptType aEncryptType);
-
-    /**
-     * @brief Selects the OpenSSL cipher for a key length.
-     *
-     * @param[in] aKey Key whose length defines the AES variant.
-     *
-     * @return AES-CTR cipher descriptor, or `nullptr` for an unsupported key
-     *         length.
-     */
-    static const EVP_CIPHER* GetEVPCipher(const AESBlob& aKey);
 
     /**
      * @brief Encrypts/decrypts a buffer at the given offset.

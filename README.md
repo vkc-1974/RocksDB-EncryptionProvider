@@ -50,6 +50,17 @@ The `linux-asan` preset builds with AddressSanitizer and UndefinedBehaviorSaniti
 - `cmake --build --preset linux-asan --parallel "$(nproc)"`
 - `ctest --preset linux-asan`
 
+If the default GCC installation lacks the sanitizer runtime (`cannot find
+.../libasan.so.8.0.0`), select clang for this build directory:
+
+- `rm -rf build/linux-asan`
+- `CC=clang CXX=clang++ cmake --preset linux-asan`
+- `cmake --build --preset linux-asan --parallel "$(nproc)"`
+
+The project also links the C++ runtime without AddressSanitizer
+(`libubsan.so` only) if only UBSan is required: configure with
+`-DCMAKE_CXX_FLAGS="-fsanitize=undefined -fno-omit-frame-pointer -g"`.
+
 ## Documentation
 
 API documentation is generated with [Doxygen](https://www.doxygen.nl/) and is
@@ -114,8 +125,12 @@ treated as errors.
 
 ## Status
 
-- AES-CTR Encryption Provider is validated with unit tests.
+- AES-CTR Encryption Provider is validated with unit tests, including NIST
+  SP 800-38A known-answer vectors for AES-128/192/256-CTR.
 - Reader / Writer applications are under development / validated end to end.
+- `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a
+  failed read/deserialization (`Error`); `QueueReader` exits with code `2` on
+  such an error instead of looping.
 - The queue is crash-consistent (atomic batches, big-endian counters) and
   covered by reopen/atomicity tests.
 - Not yet implemented: data authentication (AEAD), multi-threaded queue access,

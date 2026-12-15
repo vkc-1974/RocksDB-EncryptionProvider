@@ -549,9 +549,27 @@ Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(
 Status AES_CTR_EncryptionProvider::NewAESCTRCipherStream(const AES_CTR_EncryptionProvider::FileEncryptionInfo& aFileInfo,
                                                          AES_CTR_CipherStreamPtr_t& aResultStream) const
 {
-    auto sCipherStream = std::make_unique<AES_CTR_CipherStreamPtr_t::element_type>(aFileInfo.key_,
-                                                                                   aFileInfo.iv_);
-    aResultStream = std::move(sCipherStream);
+    //
+    // Note: `CreateCipherStream()` must never let an exception escape into
+    //       RocksDB, so the stream is validated and constructed defensively
+    if (AESBlob::ValidateLength(aFileInfo.key_.getLength(), AESBlob::BlobUsage::Key) == false ||
+        AESBlob::ValidateLength(aFileInfo.iv_.getLength(), AESBlob::BlobUsage::IV) == false) {
+        return Status::Corruption(std::format("[{0:s}] Invalid file key [{1:d}] or IV [{2:d}] length",
+                                              __FUNCTION__,
+                                              aFileInfo.key_.getLength(),
+                                              aFileInfo.iv_.getLength()));
+    }
+
+    try {
+        auto sCipherStream = std::make_unique<AES_CTR_CipherStreamPtr_t::element_type>(aFileInfo.key_,
+                                                                                       aFileInfo.iv_);
+        aResultStream = std::move(sCipherStream);
+    } catch (const std::exception& aException) {
+        return Status::IOError(std::format("[{0:s}] Failed to create cipher stream: [{1:s}]",
+                                           __FUNCTION__,
+                                           aException.what()));
+    }
+
     return Status::OK();
 }
 

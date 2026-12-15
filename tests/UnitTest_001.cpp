@@ -7,7 +7,12 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include <rocksdb/env.h>
 #include <boost/archive/binary_oarchive.hpp>
 #include <boost/archive/binary_iarchive.hpp>
@@ -219,6 +224,43 @@ const std::string Key256 = "0123456789ABCDEFfedcba9876543210";
 /// @brief 16-byte (128-bit) test IV / CTR counter block.
 const std::string IV128 = "qwertyasdfghzxcv";
 
+/**
+ * @brief Decodes a hexadecimal string into a byte string.
+ *
+ * @param[in] aHex Hexadecimal representation (even number of characters).
+ *
+ * @return Decoded bytes.
+ */
+std::string FromHex(const std::string& aHex)
+{
+    BOOST_REQUIRE_EQUAL(aHex.size() % 2, 0);
+
+    const auto sNibble = [](const char aChar) -> unsigned int {
+        if (aChar >= '0' && aChar <= '9') {
+            return static_cast<unsigned int>(aChar - '0');
+        }
+        if (aChar >= 'a' && aChar <= 'f') {
+            return static_cast<unsigned int>(aChar - 'a' + 10);
+        }
+        if (aChar >= 'A' && aChar <= 'F') {
+            return static_cast<unsigned int>(aChar - 'A' + 10);
+        }
+        BOOST_FAIL("Invalid hexadecimal character [" << aChar << "]");
+        return 0;
+    };
+
+    std::string sResult;
+    sResult.reserve(aHex.size() / 2);
+
+    for (std::size_t sIdx = 0; sIdx < aHex.size(); sIdx += 2) {
+        const unsigned int sHigh = sNibble(aHex[sIdx]);
+        const unsigned int sLow = sNibble(aHex[sIdx + 1]);
+        sResult.push_back(static_cast<char>((sHigh << 4) | sLow));
+    }
+
+    return sResult;
+}
+
 #ifdef BLOCK_ENCRYPT_DECRYPT_TESTS
 /**
  * @brief Encrypts and decrypts `aDataSize` bytes in single-block mode.
@@ -376,6 +418,121 @@ void doStreamEncryptDecryptTest([[maybe_unused]] const std::string& aStreamName,
                                   aDataSize - sOffset) == 0);
         sOffset += sOffsetIncrement;
     }
+}
+
+/**
+ * @brief Checks a NIST SP 800-38A AES-CTR known-answer vector.
+ *
+ * Encrypts the plaintext in one pass, compares the result with the expected
+ * ciphertext, decrypts it back and checks that a single block encrypted at an
+ * unaligned-to-stream offset matches the corresponding ciphertext slice.
+ *
+ * @param[in] aKeyHex        AES key (16/24/32 bytes) in hexadecimal.
+ * @param[in] aIVHex         Initial counter block (16 bytes) in hexadecimal.
+ * @param[in] aPlainHex      Plaintext blocks in hexadecimal.
+ * @param[in] aCipherHex     Expected ciphertext blocks in hexadecimal.
+ */
+void doAESCTRKnownAnswerTest(const std::string& aKeyHex,
+                             const std::string& aIVHex,
+                             const std::string& aPlainHex,
+                             const std::string& aCipherHex)
+{
+    const std::string sKey = FromHex(aKeyHex);
+    const std::string sIV = FromHex(aIVHex);
+    const std::string sPlain = FromHex(aPlainHex);
+    const std::string sExpectedCipher = FromHex(aCipherHex);
+
+    BOOST_REQUIRE_EQUAL(sPlain.size(), sExpectedCipher.size());
+    BOOST_REQUIRE_EQUAL(sIV.size(), ROCKSDB_NAMESPACE::AESBlob::AESMaxIVLength);
+
+    ROCKSDB_NAMESPACE::AESBlob sKeyBlob(sKey);
+    ROCKSDB_NAMESPACE::AESBlob sIVBlob(sIV);
+
+    auto sCipherStream = std::make_unique<ROCKSDB_NAMESPACE::AES_CTR_CipherStream>(sKeyBlob,
+                                                                                   sIVBlob);
+
+    std::vector<char> sData(sPlain.begin(), sPlain.end());
+
+    auto sStatus = sCipherStream->Encrypt(0, sData.data(), sData.size());
+    BOOST_REQUIRE(sStatus.ok());
+    BOOST_REQUIRE(std::memcmp(sData.data(),
+                              sExpectedCipher.data(),
+                              sExpectedCipher.size()) == 0);
+
+    //
+    // Decrypt back to the original plaintext
+    sStatus = sCipherStream->Decrypt(0, sData.data(), sData.size());
+    BOOST_REQUIRE(sStatus.ok());
+    BOOST_REQUIRE(std::memcmp(sData.data(), sPlain.data(), sPlain.size()) == 0);
+
+    //
+    // Random access: a single block encrypted at its file offset must match
+    // the corresponding block of the full pass (counter = IV + offset / 16)
+    constexpr std::size_t sBlockSize = 16;
+    BOOST_REQUIRE(sPlain.size() >= 3 * sBlockSize);
+
+    std::vector<char> sBlock(sPlain.begin() + sBlockSize,
+                             sPlain.begin() + 2 * sBlockSize);
+    sStatus = sCipherStream->Encrypt(sBlockSize, sBlock.data(), sBlock.size());
+    BOOST_REQUIRE(sStatus.ok());
+    BOOST_REQUIRE(std::memcmp(sBlock.data(),
+                              sExpectedCipher.data() + sBlockSize,
+                              sBlockSize) == 0);
+}
+
+/**
+ * @brief Checks an encrypt/decrypt round-trip for one offset/size pair.
+ *
+ * Verifies that encrypting in one call and in two adjacent chunks produces the
+ * same ciphertext, and that decrypting restores the plaintext. This exercises
+ * partial blocks at the beginning and at the end of the buffer.
+ *
+ * @param[in] aKey       AES key (16/24/32 bytes).
+ * @param[in] aIV        16-byte IV.
+ * @param[in] aOffset    File offset of the buffer.
+ * @param[in] aDataSize  Number of bytes in the buffer.
+ */
+void doStreamRoundTripCheck(const std::string& aKey,
+                            const std::string& aIV,
+                            const std::uint64_t aOffset,
+                            const std::size_t aDataSize)
+{
+    std::vector<char> sPlain(aDataSize);
+
+    for (std::size_t sIdx = 0; sIdx < aDataSize; sIdx++) {
+        sPlain[sIdx] = static_cast<char>('A' + ((sIdx * 31 + aOffset) % 26));
+    }
+
+    auto sCipherStream = std::make_unique<ROCKSDB_NAMESPACE::AES_CTR_CipherStream>(aKey,
+                                                                                   aIV);
+
+    std::vector<char> sEncrypted = sPlain;
+    BOOST_REQUIRE(sCipherStream->Encrypt(aOffset,
+                                         sEncrypted.data(),
+                                         sEncrypted.size()).ok());
+    if (aDataSize > 1) {
+        BOOST_REQUIRE(std::memcmp(sEncrypted.data(), sPlain.data(), aDataSize) != 0);
+    }
+
+    //
+    // Splitting the buffer into two adjacent calls must not change the output
+    if (aDataSize > 1) {
+        std::vector<char> sSplit = sPlain;
+        const std::size_t sFirstPart = aDataSize / 2;
+
+        BOOST_REQUIRE(sCipherStream->Encrypt(aOffset,
+                                             sSplit.data(),
+                                             sFirstPart).ok());
+        BOOST_REQUIRE(sCipherStream->Encrypt(aOffset + sFirstPart,
+                                             sSplit.data() + sFirstPart,
+                                             aDataSize - sFirstPart).ok());
+        BOOST_REQUIRE(sSplit == sEncrypted);
+    }
+
+    BOOST_REQUIRE(sCipherStream->Decrypt(aOffset,
+                                         sEncrypted.data(),
+                                         sEncrypted.size()).ok());
+    BOOST_REQUIRE(sEncrypted == sPlain);
 }
 #endif //  STREAM_ENCRYPT_DECRYPT_TESTS
 
@@ -907,8 +1064,129 @@ BOOST_AUTO_TEST_CASE(test_case_009)
         doStreamEncryptDecryptTest("test_case_009", sOffset, 4096, Key256, IV128);
     }
 }
-#if 0
-#endif //  0
+BOOST_AUTO_TEST_CASE(test_case_010)
+{
+    //
+    // NIST SP 800-38A, F.5.1 CTR-AES128.Encrypt
+    //
+    doAESCTRKnownAnswerTest(
+        "2b7e151628aed2a6abf7158809cf4f3c",
+        "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "6bc1bee22e409f96e93d7e117393172a"
+        "ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef"
+        "f69f2445df4f9b17ad2b417be66c3710",
+        "874d6191b620e3261bef6864990db6ce"
+        "9806f66b7970fdff8617187bb9fffdff"
+        "5ae4df3edbd5d35e5b4f09020db03eab"
+        "1e031dda2fbe03d1792170a0f3009cee");
+}
+
+BOOST_AUTO_TEST_CASE(test_case_011)
+{
+    //
+    // NIST SP 800-38A, F.5.2 CTR-AES192.Encrypt
+    //
+    doAESCTRKnownAnswerTest(
+        "8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b",
+        "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "6bc1bee22e409f96e93d7e117393172a"
+        "ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef"
+        "f69f2445df4f9b17ad2b417be66c3710",
+        "1abc932417521ca24f2b0459fe7e6e0b"
+        "090339ec0aa6faefd5ccc2c6f4ce8e94"
+        "1e36b26bd1ebc670d1bd1d665620abf7"
+        "4f78a7f6d29809585a97daec58c6b050");
+}
+
+BOOST_AUTO_TEST_CASE(test_case_012)
+{
+    //
+    // NIST SP 800-38A, F.5.3 CTR-AES256.Encrypt
+    //
+    doAESCTRKnownAnswerTest(
+        "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+        "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+        "6bc1bee22e409f96e93d7e117393172a"
+        "ae2d8a571e03ac9c9eb76fac45af8e51"
+        "30c81c46a35ce411e5fbc1191a0a52ef"
+        "f69f2445df4f9b17ad2b417be66c3710",
+        "601ec313775789a5b7a7f504bbf3d228"
+        "f443e3ca4d62b59aca84e990cacaf5c5"
+        "2b0930daa23de94ce87017ba2d84988d"
+        "dfc9c58db67aada613c2dd08457941a6");
+}
+
+BOOST_AUTO_TEST_CASE(test_case_013)
+{
+    //
+    // Property test: decrypt(encrypt(x)) == x for deterministic pseudo-random
+    // sizes and file offsets across all key lengths
+    //
+    std::mt19937 sRng{0x5EED1234u};
+    std::uniform_int_distribution<std::size_t> sSizeDist{1, 8192};
+    std::uniform_int_distribution<std::uint64_t> sOffsetDist{0, 512};
+    const std::string sKeys[] = { Key128, Key192, Key256 };
+
+    for (int sIdx = 0; sIdx < 120; sIdx++) {
+        doStreamRoundTripCheck(sKeys[static_cast<std::size_t>(sIdx) % 3],
+                               IV128,
+                               sOffsetDist(sRng),
+                               sSizeDist(sRng));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_014)
+{
+    //
+    // Boundary sizes (including 1, 15, 16, 17, 4095, 4096, 4097) and aligned
+    // and unaligned offsets exercise partial blocks at both ends of a buffer
+    //
+    constexpr std::size_t sSizes[] = { 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 4095, 4096, 4097 };
+    constexpr std::uint64_t sOffsets[] = { 0, 1, 7, 15, 16, 17, 160 };
+    const std::string sKeys[] = { Key128, Key192, Key256 };
+
+    std::size_t sKeyIdx = 0;
+
+    for (const std::size_t sSize: sSizes) {
+        for (const std::uint64_t sOffset: sOffsets) {
+            doStreamRoundTripCheck(sKeys[sKeyIdx % 3], IV128, sOffset, sSize);
+            sKeyIdx++;
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_015)
+{
+    //
+    // Stream and block cipher reject blobs whose usage/length is wrong: a
+    // 24-byte key passed as an IV must not be silently truncated to 16 bytes
+    //
+    const auto sTryKeyAsIV = []() {
+        ROCKSDB_NAMESPACE::AESBlob sKey(Key128);
+        ROCKSDB_NAMESPACE::AESBlob sBadIV(Key192);
+        ROCKSDB_NAMESPACE::AES_CTR_CipherStream sStream(sKey, sBadIV);
+        (void)sStream;
+    };
+    BOOST_REQUIRE_THROW(sTryKeyAsIV(), std::invalid_argument);
+
+    const auto sTryEmptyKey = []() {
+        ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+        ROCKSDB_NAMESPACE::AESBlob sIV(IV128);
+        ROCKSDB_NAMESPACE::AES_CTR_CipherStream sStream(sEmptyKey, sIV);
+        (void)sStream;
+    };
+    BOOST_REQUIRE_THROW(sTryEmptyKey(), std::invalid_argument);
+
+    const auto sTryBadIVBlockCipher = []() {
+        ROCKSDB_NAMESPACE::AESBlob sKey(Key128);
+        ROCKSDB_NAMESPACE::AESBlob sBadIV(Key192);
+        ROCKSDB_NAMESPACE::AESBlockCipher sCipher(sKey, sBadIV);
+        (void)sCipher;
+    };
+    BOOST_REQUIRE_THROW(sTryBadIVBlockCipher(), std::invalid_argument);
+}
 
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  STREAM_ENCRYPT_DECRYPT_TESTS
@@ -1437,6 +1715,36 @@ using AtomicityQueue_t = PersistentQueue<TestData,
                                          PersistentQueueLimits::RecomendedAlignment>;
 
 constexpr std::size_t TestArraySize = sizeof(TestArray) / sizeof(TestArray[0]);
+
+/**
+ * @brief Deserializer which always rejects the stored bytes.
+ *
+ * Emulates a corrupted queue element (or a payload written by an incompatible
+ * version) so that `fetch()` is required to report `Error` instead of hanging.
+ */
+class FailingDeserializer
+{
+public:
+    /**
+     * @brief Rejects any input.
+     *
+     * @return Always `false`.
+     */
+    bool operator()(const void* /* aRawData */,
+                    const std::size_t /* aRawDataSize */,
+                    const std::size_t /* aAlignment */,
+                    TestData& /* aValue */)
+    {
+        return false;
+    }
+};
+
+/// @brief Queue type whose deserializer always fails.
+using FailingQueue_t = PersistentQueue<TestData,
+                                       Serializer,
+                                       FailingDeserializer,
+                                       PersistentQueueLimits::RocksDBMaxRawDataSize,
+                                       PersistentQueueLimits::RecomendedAlignment>;
 } // namespace
 
 BOOST_AUTO_TEST_CASE(test_case_001)
@@ -1652,6 +1960,35 @@ BOOST_AUTO_TEST_CASE(test_case_005)
         BOOST_REQUIRE(sValue.field1_ == TestArray[0].field1_);
         BOOST_REQUIRE(sQueue.pop() == true);
         BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_006)
+{
+    //
+    // `fetch()` distinguishes an empty queue from a failed read/deserialization:
+    // a corrupted head element yields `Error` (so a reader can exit instead of
+    // spinning), the element stays in place, and `get()` still returns false
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        FailingQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.fetch(sValue) == FailingQueue_t::FetchResult::Error);
+        BOOST_REQUIRE(sQueue.get(sValue) == false);
+        BOOST_REQUIRE(sQueue.empty() == false);
+        BOOST_REQUIRE_EQUAL(sQueue.size(), 1);
+
+        BOOST_REQUIRE(sQueue.pop() == true);
+        BOOST_REQUIRE(sQueue.fetch(sValue) == FailingQueue_t::FetchResult::Empty);
     }
 
     std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);

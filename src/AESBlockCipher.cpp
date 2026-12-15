@@ -7,11 +7,21 @@ namespace ROCKSDB_NAMESPACE
 AESBlockCipher::AESBlockCipher(const AESBlob& aKey, const AESBlob& aIV)
     : key_(aKey),
       iv_(aIV),
-      totalEncryptedLen_(0),
-      totalDecryptedLen_(0),
       cipherEncryptCtx_(CreateEVPCipherCtxPtr()),
       cipherDecryptCtx_(CreateEVPCipherCtxPtr())
 {
+    if (AESBlob::ValidateLength(key_.getLength(), AESBlob::BlobUsage::Key) == false) {
+        throw std::invalid_argument(std::format("[{0:s}] Unsupported key length [{1:d}]",
+                                                __FUNCTION__,
+                                                key_.getLength()));
+    }
+
+    if (AESBlob::ValidateLength(iv_.getLength(), AESBlob::BlobUsage::IV) == false) {
+        throw std::invalid_argument(std::format("[{0:s}] Unsupported IV length [{1:d}]",
+                                                __FUNCTION__,
+                                                iv_.getLength()));
+    }
+
     if (!cipherEncryptCtx_) {
         throw std::runtime_error(std::format("[{0:s}] Failed to create encrypt cipher context",
                                              __FUNCTION__));
@@ -30,7 +40,7 @@ AESBlockCipher::AESBlockCipher(const AESBlob& aKey, const AESBlob& aIV)
         throw std::runtime_error(handleError(__FUNCTION__));
     }
 
-    if (EVP_EncryptInit_ex(cipherDecryptCtx_.get(),
+    if (EVP_DecryptInit_ex(cipherDecryptCtx_.get(),
                            GetEVPCipher(key_),
                            nullptr,
                            key_.getBlob().data(),
@@ -48,11 +58,11 @@ const EVP_CIPHER* AESBlockCipher::GetEVPCipher(const AESBlob& aKey)
     switch (aKey.getLength())
     {
     case 16:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_128_ctr());
+        return EVP_aes_128_ctr();
     case 24:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_192_ctr());
+        return EVP_aes_192_ctr();
     case 32:
-        return reinterpret_cast<const EVP_CIPHER*>(EVP_aes_256_ctr());
+        return EVP_aes_256_ctr();
     }
 
     return nullptr;
@@ -110,7 +120,7 @@ Status AESBlockCipher::Decrypt(char* aData)
     unsigned char* sData = const_cast<unsigned char*>(reinterpret_cast<const unsigned char*>(aData));
     int sResLen = 0;
 
-    if (EVP_EncryptUpdate(cipherDecryptCtx_.get(),
+    if (EVP_DecryptUpdate(cipherDecryptCtx_.get(),
                           sData,
                           &sResLen,
                           sData,

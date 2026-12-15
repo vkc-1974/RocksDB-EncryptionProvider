@@ -363,6 +363,7 @@ public:
      * @param[in] aKey AES key (16/24/32 bytes).
      * @param[in] aIV  Initialisation vector (16 bytes).
      *
+     * @throws std::invalid_argument if the key or IV length is unsupported.
      * @throws std::runtime_error if a cipher context cannot be created or
      *         OpenSSL fails to initialise the cipher.
      */
@@ -413,12 +414,6 @@ private:
 
     /// @brief Initialisation vector used by both directions.
     AESBlob iv_;
-
-    /// @brief Total number of bytes encrypted so far (diagnostics only).
-    int totalEncryptedLen_;
-
-    /// @brief Total number of bytes decrypted so far (diagnostics only).
-    int totalDecryptedLen_;
 
     /// @brief OpenSSL context for the encrypting direction.
     EVP_CIPHER_CTX_ptr cipherEncryptCtx_;
