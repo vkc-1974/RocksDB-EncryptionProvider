@@ -1,5 +1,8 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
+#include <string>
 #include "AES_CTR_CipherStream.h"
 
 /**
@@ -16,34 +19,54 @@ namespace ROCKSDB_NAMESPACE
  *
  * For each file RocksDB asks the provider to create a file prefix
  * (`CreateNewPrefix()`), and later to create a cipher stream for that prefix
- * (`CreateCipherStream()`). The prefix carries everything needed to decrypt
- * the file: a magic string, the file key wrapped (encrypted) with the master
- * key, and the file IV in plain form.
+ * (`CreateCipherStream()`). The prefix (1024 bytes) carries everything needed
+ * to decrypt the file: a magic string, a format version, the master key id,
+ * a random IV used to wrap the file key, the wrapped file key, the file IV in
+ * plain form and an HMAC-SHA256 which authenticates the whole header.
  *
- * @par Encryption header layout (1024 bytes)
+ * @par Encryption header layout (format version 2, 1024 bytes)
  * | Offset            | Field                                  | Size      |
  * |-------------------|----------------------------------------|-----------|
  * | 0                 | magic (`"Encrypted"`)                  | 9         |
- * | 9                 | file key length (bytes)                | 1         |
- * | 10                | file key encrypted with the master key | 16/24/32  |
- * | 10 + key length   | IV length (bytes)                      | 1         |
- * | 11 + key length   | file IV (plain)                        | 16        |
- * | ...               | zero padding up to                     | 1024      |
+ * | 9                 | format version (`2`)                   | 1         |
+ * | 10                | flags (bit 0: header is authenticated) | 1         |
+ * | 11                | master key id (big-endian)             | 4         |
+ * | 15                | key-wrap IV length (`16`)              | 1         |
+ * | 16                | key-wrap IV (random, plain)            | 16        |
+ * | 32                | file key length (`16`/`24`/`32`)       | 1         |
+ * | 33                | file key wrapped with the master key   | 16/24/32  |
+ * | 33 + key length   | file IV length (`16`)                  | 1         |
+ * | 34 + key length   | file IV (plain)                        | 16        |
+ * | ...               | zero padding                           | -         |
+ * | 992               | HMAC-SHA256 (header[0..992))           | 32        |
  *
- * The key length defines the AES variant used for the file (AES-128/192/256);
- * the IV is the 128-bit initial CTR counter block (see
- * `AES_CTR_CipherStream`), so only 16-byte IVs are accepted.
+ * The per-file key is wrapped with the master key using AES-CTR and a random
+ * per-file wrap IV, so a keystream is never reused for different keys. The
+ * header HMAC covers every field above, therefore a modified header (including
+ * the plain file IV) is rejected with `Status::Corruption` instead of
+ * producing silently corrupted plaintext.
  *
  * @warning Exceptions must never propagate out of the overridden methods:
  *          RocksDB is not exception-safe. All errors are reported via
  *          `Status` (see the RocksDB `EncryptionProvider` contract).
  *
- * @note The same master key is used for all files, while every file gets its
- *       own random key and IV, so a file key compromise does not affect other
- *       files.
+ * @warning The data itself is still encrypted with plain AES-CTR, which does
+ *          not authenticate ciphertext. Header tampering is detected, data
+ *          tampering is not.
  *
- * @todo Authenticate the header and the data (e.g. HMAC/GCM); currently a
- *       modified ciphertext or header is not detected.
+ * @note The same master key is used for all files, while every file gets its
+ *       own random key, wrap IV and file IV. The master key id stored in the
+ *       header is derived from the master key (SHA-256), which makes future
+ *       key rotation possible.
+ *
+ * @note The header is not bound to the file name: RocksDB may create a file
+ *       under a temporary name and rename it afterwards, so a file name cannot
+ *       be used as stable associated data. The HMAC still detects any
+ *       modification of the header itself.
+ *
+ * @note Format version 1 (unversioned, unauthenticated header) is no longer
+ *       accepted: databases created by older versions must be recreated or
+ *       migrated.
  */
 class AES_CTR_EncryptionProvider: public EncryptionProvider
 {
@@ -75,16 +98,16 @@ public:
     /**
      * @brief Creates a new encryption header for a file.
      *
-     * Generates a random file key (of the master key size) and a random
-     * 16-byte IV, encrypts the file key with the master key and writes the
-     * header into @p aPrefix.
+     * Generates a random file key (of the master key size), a random key-wrap
+     * IV and a random 16-byte file IV, wraps the file key with the master key,
+     * writes the header into @p aPrefix and authenticates it with HMAC-SHA256.
      *
-     * @param[in]  aFName        File name (for diagnostics only).
+     * @param[in]  aFName        File name (diagnostics only).
      * @param[out] aPrefix       Buffer to write the header into.
      * @param[in]  aPrefixLength Buffer length; must equal `GetPrefixLength()`.
      *
      * @return `Status::OK()` on success, `Status::Corruption()` if the length
-     *         is wrong, or an I/O `Status` on a random generator failure.
+     *         is wrong, or an I/O `Status` on a random generator/HMAC failure.
      *
      * @note Must not throw.
      */
@@ -95,16 +118,18 @@ public:
     /**
      * @brief Creates a cipher stream for a file from its stored prefix.
      *
-     * Parses the encryption header in @p aPrefix, decrypts the file key and
-     * returns a new AES-CTR cipher stream bound to that file.
+     * Authenticates the header with HMAC-SHA256, validates the version, master
+     * key id and both blob lengths, unwraps the file key and returns a new
+     * AES-CTR cipher stream bound to that file.
      *
-     * @param[in]  aFName   File name (for diagnostics only).
+     * @param[in]  aFName   File name (diagnostics only).
      * @param[in]  aOptions File options (currently unused).
      * @param[in]  aPrefix  File prefix as read from the file.
      * @param[out] aResult  Receives the new cipher stream.
      *
      * @return `Status::OK()` on success, `Status::Corruption()` for a
-     *         truncated or invalid header, or an error `Status` on failure.
+     *         truncated, modified or otherwise invalid header, or an error
+     *         `Status` on failure.
      *
      * @note Must not throw: all header parsing errors are converted to
      *       `Status`.
@@ -155,6 +180,56 @@ private:
     /// @brief Length of the magic string without the terminating zero.
     static constexpr std::size_t EncryptionHeaderMagicLength = sizeof(EncryptionHeaderMagic) - sizeof(EncryptionHeaderMagic[0]);
 
+    /// @brief Supported header format version.
+    static constexpr unsigned char EncryptionHeaderVersion = 2;
+
+    /// @brief Offset of the format version field.
+    static constexpr std::size_t EncryptionHeaderVersionOffset = EncryptionHeaderMagicLength;
+
+    /// @brief Offset of the flags field.
+    static constexpr std::size_t EncryptionHeaderFlagsOffset = EncryptionHeaderVersionOffset + 1;
+
+    /// @brief Header is authenticated with HMAC-SHA256.
+    static constexpr unsigned char EncryptionHeaderFlagAuthenticated = 0x01;
+
+    /// @brief Offset of the master key id field.
+    static constexpr std::size_t EncryptionHeaderKeyIdOffset = EncryptionHeaderFlagsOffset + 1;
+
+    /// @brief Length of the master key id field.
+    static constexpr std::size_t EncryptionHeaderKeyIdLength = 4;
+
+    /// @brief Offset of the key-wrap IV length field.
+    static constexpr std::size_t EncryptionHeaderWrapIVLengthOffset = EncryptionHeaderKeyIdOffset + EncryptionHeaderKeyIdLength;
+
+    /// @brief Offset of the key-wrap IV (random, stored in plain form).
+    static constexpr std::size_t EncryptionHeaderWrapIVOffset = EncryptionHeaderWrapIVLengthOffset + 1;
+
+    /// @brief Length of the key-wrap IV (128-bit CTR counter block).
+    static constexpr std::size_t EncryptionHeaderWrapIVLength = AESBlob::AESMaxIVLength;
+
+    /// @brief Offset of the file key length field.
+    static constexpr std::size_t EncryptionHeaderKeyLengthOffset = EncryptionHeaderWrapIVOffset + EncryptionHeaderWrapIVLength;
+
+    /// @brief Offset of the wrapped file key.
+    static constexpr std::size_t EncryptionHeaderKeyOffset = EncryptionHeaderKeyLengthOffset + 1;
+
+    /// @brief Length of the header HMAC-SHA256.
+    static constexpr std::size_t EncryptionHeaderHmacLength = 32;
+
+    /// @brief Offset of the header HMAC-SHA256 (authenticates bytes before it).
+    static constexpr std::size_t EncryptionHeaderHmacOffset = EncryptionHeaderLength - EncryptionHeaderHmacLength;
+
+    /**
+     * @brief Derives the master key id from the key material.
+     *
+     * The id is the first four bytes (big-endian) of `SHA-256(key)`.
+     *
+     * @param[in] aKey Master key.
+     *
+     * @return 32-bit key identifier.
+     */
+    static std::uint32_t ComputeKeyId(const AESBlob& aKey);
+
     /**
      * @brief Generates @p aKeySize random bytes (cryptographically secure).
      *
@@ -169,22 +244,55 @@ private:
     /**
      * @brief Encrypts a file key in place with the master key.
      *
-     * Uses the master key with a zero counter and offset 0 (key wrapping).
+     * Uses the per-file wrap IV stored in the header, so the keystream is
+     * never reused for different keys.
      *
      * @param[in,out] aFileKey File key to encrypt; length is preserved.
+     * @param[in]     aWrapIV  Random per-file key-wrap IV (16 bytes).
      *
      * @return `Status::OK()` on success, an error `Status` on failure.
      */
-    Status EncryptFileKey(AESBlob& aFileKey) const;
+    Status EncryptFileKey(AESBlob& aFileKey, const AESBlob& aWrapIV) const;
 
     /**
      * @brief Decrypts a file key in place with the master key.
      *
      * @param[in,out] aFileKey Wrapped file key; length is preserved.
+     * @param[in]     aWrapIV  Random per-file key-wrap IV (16 bytes).
      *
      * @return `Status::OK()` on success, an error `Status` on failure.
      */
-    Status DecryptFileKey(AESBlob& aFileKey) const;
+    Status DecryptFileKey(AESBlob& aFileKey, const AESBlob& aWrapIV) const;
+
+    using HMACBody_t = std::array<unsigned char, EncryptionHeaderHmacLength>;
+
+    /**
+     * @brief Computes the header HMAC-SHA256.
+     *
+     * The authentication tag covers the first `EncryptionHeaderHmacOffset`
+     * bytes of the header.
+     *
+     * @param[in]  aHeader       Header bytes.
+     * @param[in]  aHeaderLength Number of authenticated header bytes.
+     * @param[out] aHmac         Receives the 32-byte tag.
+     *
+     * @return `Status::OK()` on success, `Status::IOError()` on OpenSSL
+     *         failure.
+     */
+
+    Status ComputeHeaderHmac(const char* aHeader,
+                             const std::size_t aHeaderLength,
+                             HMACBody_t& aHmac) const;
+
+    /**
+     * @brief Verifies the header HMAC-SHA256 in constant time.
+     *
+     * @param[in] aPrefix Header bytes.
+     *
+     * @return `Status::OK()` if the tag matches, `Status::Corruption()` if it
+     *         does not, `Status::IOError()` on OpenSSL failure.
+     */
+    Status VerifyHeaderHmac(const Slice& aPrefix) const;
 
     /**
      * @brief Writes a new encryption header into a buffer.
@@ -202,15 +310,17 @@ private:
     /**
      * @brief Parses and validates an encryption header.
      *
-     * Checks the magic, both blob lengths and the zero padding, then unwraps
-     * the file key. Never throws; on failure @p aFileInfoData is untouched.
+     * Checks the size, magic, version and HMAC first, then validates the
+     * master key id, both blob lengths and the zero padding, and finally
+     * unwraps the file key. Never throws; on failure @p aFileInfoData is
+     * untouched.
      *
      * @param[in]  aPrefix       File prefix (`EncryptionHeaderLength` bytes).
      * @param[out] aFileInfoData Parsed file key and IV.
      *
      * @return `Status::OK()` on success, `Status::Corruption()` for an
-     *         invalid/truncated header, or an error `Status` if the file key
-     *         cannot be decrypted.
+     *         invalid/truncated/unauthenticated header, or an error `Status`
+     *         if the file key cannot be decrypted.
      */
     Status ReadEncryptionHeader(const Slice& aPrefix,
                                 FileEncryptionInfo& aFileInfoData) const;
@@ -247,6 +357,9 @@ private:
 
     /// @brief Master key used to wrap/unwrap per-file keys.
     AESBlob key_;
+
+    /// @brief Master key id stored in every header (see `ComputeKeyId`).
+    std::uint32_t keyId_ = 0;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

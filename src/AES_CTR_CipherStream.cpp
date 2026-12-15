@@ -43,17 +43,17 @@ void AES_CTR_CipherStream::AllocateScratch(std::string& aScratch)
     aScratch.resize(BlockSize());
 }
 
-Status AES_CTR_CipherStream::EncryptBlock(uint64_t aBlockIndex,
-                                          char* aData,
-                                          char* aScratch)
+Status AES_CTR_CipherStream::EncryptBlock(uint64_t /* aBlockIndex */,
+                                          char* /* aData */,
+                                          char* /* aScratch */)
 {
     return Status::NotSupported(std::format("{} cannot be called",
                                             __FUNCTION__));
 }
 
-Status AES_CTR_CipherStream::DecryptBlock(uint64_t aBlockIndex,
-                                          char* aData,
-                                          char* aScratch)
+Status AES_CTR_CipherStream::DecryptBlock(uint64_t /* aBlockIndex */,
+                                          char* /* aData */,
+                                          char* /* aScratch */)
 {
     return Status::NotSupported(std::format("{} cannot be called",
                                             __FUNCTION__));

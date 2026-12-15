@@ -12,7 +12,7 @@
 #include <boost/archive/binary_oarchive.hpp>
 #include <boost/archive/binary_iarchive.hpp>
 #include <boost/serialization/serialization.hpp>
-#include <boost/test/included/unit_test.hpp>
+#include <boost/test/unit_test.hpp>
 #include "BaseUtils.h"
 #include "AES_CTR_EncryptionProvider.h"
 #include "PersistentQueue.h"
@@ -94,10 +94,11 @@ struct TestData
      *
      * @tparam Archive Boost archive type.
      * @param[in,out] aArchive Archive to write to or read from.
-     * @param[in]     aVersion Archive version (unused).
+     *
+     * @note The second parameter is the Boost archive version; it is unused.
      */
     template<class Archive>
-        void serialize(Archive& aArchive, const unsigned int aVersion) {
+        void serialize(Archive& aArchive, const unsigned int /* aVersion */) {
         aArchive & field1_;
         aArchive & field2_;
         aArchive & field3_;
@@ -313,7 +314,7 @@ void doBlockEncryptDecryptTest(const std::size_t aDataSize,
  * @param[in] aKey        AES key (16/24/32 bytes).
  * @param[in] aIV         16-byte IV.
  */
-void doStreamEncryptDecryptTest(const std::string& aStreamName,
+void doStreamEncryptDecryptTest([[maybe_unused]] const std::string& aStreamName,
                                 const std::uint64_t aOffset,
                                 const std::size_t aDataSize,
                                 const std::string& aKey,
@@ -668,13 +669,19 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 #ifdef ENCRYPTION_HEADER_VALIDATION_TESTS
 //
 // Note: the values below mirror the on-disk encryption header layout
-//       (see AES_CTR_EncryptionProvider):
-//         * magic       - "Encrypted" (9 bytes)
-//         * key length  - 1 byte
-//         * file key    - 16/24/32 bytes
-//         * IV length   - 1 byte
-//         * file IV     - 16 bytes (for a 128-bit key)
-//         * zero padding up to 1024 bytes
+//       (format version 2, see AES_CTR_EncryptionProvider):
+//         * magic            - "Encrypted" (9 bytes)
+//         * version          - 1 byte (2)
+//         * flags            - 1 byte (bit 0: header is authenticated)
+//         * master key id    - 4 bytes (big-endian)
+//         * wrap IV length   - 1 byte
+//         * wrap IV          - 16 bytes
+//         * key length       - 1 byte
+//         * file key         - 16/24/32 bytes (wrapped)
+//         * IV length        - 1 byte
+//         * file IV          - 16 bytes
+//         * zero padding up to 992 bytes
+//         * HMAC-SHA256      - 32 bytes
 //
 
 /// @brief Total encryption header (file prefix) size in bytes.
@@ -683,8 +690,26 @@ constexpr std::size_t HeaderSize = 1024;
 /// @brief Length of the header magic string (`"Encrypted"`).
 constexpr std::size_t HeaderMagicLength = 9;
 
+/// @brief Supported header format version.
+constexpr unsigned char HeaderVersion = 2;
+
+/// @brief Offset of the format version field.
+constexpr std::size_t HeaderVersionOffset = HeaderMagicLength;
+
+/// @brief Offset of the flags field.
+constexpr std::size_t HeaderFlagsOffset = HeaderVersionOffset + 1;
+
+/// @brief Offset of the master key id field.
+constexpr std::size_t HeaderKeyIdOffset = HeaderFlagsOffset + 1;
+
+/// @brief Offset of the key-wrap IV length field.
+constexpr std::size_t HeaderWrapIVLengthOffset = HeaderKeyIdOffset + 4;
+
+/// @brief Offset of the key-wrap IV.
+constexpr std::size_t HeaderWrapIVOffset = HeaderWrapIVLengthOffset + 1;
+
 /// @brief Offset of the one-byte file key length field.
-constexpr std::size_t HeaderKeyLengthOffset = HeaderMagicLength;
+constexpr std::size_t HeaderKeyLengthOffset = HeaderWrapIVOffset + 16;
 
 /// @brief Offset of the file key (assuming a 16-byte key).
 constexpr std::size_t HeaderKeyOffset = HeaderKeyLengthOffset + 1;
@@ -695,17 +720,23 @@ constexpr std::size_t HeaderIVLengthOffset128 = HeaderKeyOffset + 16;
 /// @brief Offset of the file IV (16-byte key).
 constexpr std::size_t HeaderIVOffset128 = HeaderIVLengthOffset128 + 1;
 
+/// @brief Offset of the header HMAC-SHA256.
+constexpr std::size_t HeaderHmacOffset = HeaderSize - 32;
+
 /// @brief File name used when creating/parsing test headers.
 constexpr char HeaderTestFileName[] = "header_test_file";
 
 /**
- * @brief Builds a valid encryption header with the AES-128 test key.
+ * @brief Builds a valid encryption header for the given master key.
  *
- * @return `HeaderSize` bytes: magic, wrapped key, IV and zero padding.
+ * @param[in] aKey Master key string (16/24/32 bytes).
+ *
+ * @return `HeaderSize` bytes: magic, version, flags, key id, wrap IV, wrapped
+ *         key, IV, zero padding and HMAC.
  */
-std::vector<char> MakeValidEncryptionHeader()
+std::vector<char> MakeValidEncryptionHeader(const std::string& aKey = Key128)
 {
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(aKey)};
     std::vector<char> sHeader(HeaderSize, 0);
 
     auto sStatus = sProvider.CreateNewPrefix(HeaderTestFileName,
@@ -722,13 +753,15 @@ std::vector<char> MakeValidEncryptionHeader()
  * @param[in] aHeader Header bytes.
  * @param[in] aSize   Number of bytes to expose as the prefix (allows
  *                    simulating truncated headers).
+ * @param[in] aKey    Master key string.
  *
  * @return Status returned by `CreateCipherStream`.
  */
 ROCKSDB_NAMESPACE::Status TryCreateCipherStream(const std::vector<char>& aHeader,
-                                                const std::size_t aSize)
+                                                const std::size_t aSize,
+                                                const std::string& aKey = Key128)
 {
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(aKey)};
     ROCKSDB_NAMESPACE::Slice sPrefix(aHeader.data(), aSize);
     ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
 
@@ -1040,6 +1073,9 @@ BOOST_AUTO_TEST_CASE(test_case_001)
 
     BOOST_REQUIRE_EQUAL(sHeader.size(), HeaderSize);
     BOOST_REQUIRE(std::memcmp(sHeader.data(), "Encrypted", HeaderMagicLength) == 0);
+    BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderVersionOffset]), HeaderVersion);
+    BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderFlagsOffset]), 1);
+    BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderWrapIVLengthOffset]), 16);
     BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderKeyLengthOffset]), 16);
     BOOST_REQUIRE_EQUAL(static_cast<unsigned char>(sHeader[HeaderIVLengthOffset128]), 16);
 
@@ -1132,7 +1168,7 @@ BOOST_AUTO_TEST_CASE(test_case_005)
     // Non-zero data in the header padding indicates corruption
     //
     std::vector<char> sHeader = MakeValidEncryptionHeader();
-    sHeader.back() = 0x7F;
+    sHeader[HeaderHmacOffset - 1] = 0x7F;
 
     const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
     BOOST_REQUIRE(sStatus.ok() == false);
@@ -1288,6 +1324,100 @@ BOOST_AUTO_TEST_CASE(test_case_008)
 
     std::fill(sHeader.begin(), sHeader.end(), static_cast<char>(0xFF));
     BOOST_REQUIRE(TryCreateCipherStream(sHeader, sHeader.size()).IsCorruption());
+}
+
+BOOST_AUTO_TEST_CASE(test_case_010)
+{
+    //
+    // Only the supported format version is accepted
+    //
+    std::vector<char> sHeader = MakeValidEncryptionHeader();
+    sHeader[HeaderVersionOffset] = static_cast<char>(1);
+
+    const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+    BOOST_REQUIRE(sStatus.ok() == false);
+    BOOST_REQUIRE(sStatus.IsCorruption());
+}
+
+BOOST_AUTO_TEST_CASE(test_case_011)
+{
+    //
+    // A valid-length header with a tampered file IV is rejected by the HMAC,
+    // i.e. header authentication is really applied (not just length checks)
+    //
+    std::vector<char> sHeader = MakeValidEncryptionHeader();
+    sHeader[HeaderIVOffset128] ^= 0x01;
+
+    const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size());
+    BOOST_REQUIRE(sStatus.ok() == false);
+    BOOST_REQUIRE(sStatus.IsCorruption());
+}
+
+BOOST_AUTO_TEST_CASE(test_case_012)
+{
+    //
+    // A header created with one master key cannot be opened with another key
+    //
+    const std::vector<char> sHeader = MakeValidEncryptionHeader(Key128);
+
+    const auto sStatus = TryCreateCipherStream(sHeader, sHeader.size(), Key192);
+    BOOST_REQUIRE(sStatus.ok() == false);
+    BOOST_REQUIRE(sStatus.IsCorruption());
+}
+
+BOOST_AUTO_TEST_CASE(test_case_013)
+{
+    //
+    // The header is intentionally not bound to the file name: RocksDB creates
+    // files under a temporary name and renames them afterwards, so a header
+    // must remain usable after a rename
+    //
+    const std::vector<char> sHeader = MakeValidEncryptionHeader(Key128);
+
+    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    ROCKSDB_NAMESPACE::Slice sPrefix(sHeader.data(), sHeader.size());
+    ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
+
+    const auto sStatus = sProvider.CreateCipherStream("another_test_file",
+                                                      ROCKSDB_NAMESPACE::EnvOptions(),
+                                                      sPrefix,
+                                                      &sStream);
+    BOOST_REQUIRE(sStatus.ok());
+    BOOST_REQUIRE(sStream != nullptr);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_014)
+{
+    //
+    // Every header gets a fresh wrap IV and a fresh file key (thus a different
+    // wrapped key and HMAC), while the master key id stays stable
+    //
+    const std::vector<char> sHeader1 = MakeValidEncryptionHeader(Key128);
+    const std::vector<char> sHeader2 = MakeValidEncryptionHeader(Key128);
+
+    BOOST_REQUIRE(std::memcmp(sHeader1.data() + HeaderWrapIVOffset,
+                              sHeader2.data() + HeaderWrapIVOffset,
+                              16) != 0);
+    BOOST_REQUIRE(std::memcmp(sHeader1.data() + HeaderKeyOffset,
+                              sHeader2.data() + HeaderKeyOffset,
+                              16) != 0);
+    BOOST_REQUIRE(std::memcmp(sHeader1.data() + HeaderHmacOffset,
+                              sHeader2.data() + HeaderHmacOffset,
+                              HeaderSize - HeaderHmacOffset) != 0);
+    BOOST_REQUIRE(std::memcmp(sHeader1.data() + HeaderKeyIdOffset,
+                              sHeader2.data() + HeaderKeyIdOffset,
+                              4) == 0);
+
+    //
+    // A different master key produces a different key id and a header that
+    // opens only with that key
+    //
+    const std::vector<char> sHeader3 = MakeValidEncryptionHeader(Key192);
+
+    BOOST_REQUIRE(std::memcmp(sHeader1.data() + HeaderKeyIdOffset,
+                              sHeader3.data() + HeaderKeyIdOffset,
+                              4) != 0);
+    BOOST_REQUIRE(TryCreateCipherStream(sHeader3, sHeader3.size(), Key192).ok());
 }
 
 BOOST_AUTO_TEST_SUITE_END();
@@ -1485,13 +1615,48 @@ BOOST_AUTO_TEST_CASE(test_case_004)
     std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
 }
 
+BOOST_AUTO_TEST_CASE(test_case_005)
+{
+    //
+    // `close()` releases the database gracefully; subsequent operations fail
+    // instead of touching a dangling handle, and the data survives a reopen
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+
+        sQueue.close();
+        sQueue.close(); // idempotent
+
+        BOOST_REQUIRE(sQueue.flush() == true);
+        BOOST_REQUIRE(sQueue.empty() == false);
+        BOOST_REQUIRE_EQUAL(sQueue.size(), 1);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == false);
+        BOOST_REQUIRE(sQueue.pop() == false);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == false);
+    }
+
+    {
+        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        BOOST_REQUIRE_EQUAL(sQueue.size(), 1);
+
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.get(sValue) == true);
+        BOOST_REQUIRE(sValue.field1_ == TestArray[0].field1_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  PERSISTENT_QUEUE_ATOMICITY_TESTS
 // ======================================================================
-
-BOOST_AUTO_TEST_SUITE(fake_test_suite);
-BOOST_AUTO_TEST_CASE(test_case_001)
-{
-    BOOST_REQUIRE(true);
-}
-BOOST_AUTO_TEST_SUITE_END();

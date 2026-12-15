@@ -182,8 +182,7 @@ public:
      */
     inline PersistentQueue(const std::filesystem::path& aDBFile,
                            const ROCKSDB_NAMESPACE::AESBlob& aKey)
-        : dbFile_(aDBFile),
-          db_(),
+        : db_(),
           head_(1),
           tail_(1)
     {
@@ -216,12 +215,12 @@ public:
 
         //
         // Open RocksDB
-        auto sStatus = rocksdb::DB::Open(sOptions, dbFile_.string(), &db_);
+        auto sStatus = rocksdb::DB::Open(sOptions, aDBFile.string(), &db_);
         if (!sStatus.ok()) {
              throw std::runtime_error(std::format("{0:s} rocksdb::DB::Open(\"{1:s}\") failed "
                                                  "due to the issue [{2:s}]",
                                                  __FUNCTION__,
-                                                  dbFile_.string(),
+                                                  aDBFile.string(),
                                                   sStatus.ToString()));
         }
         //
@@ -233,6 +232,52 @@ public:
     }
 
     /**
+     * @brief Flushes the database and synchronises the WAL.
+     *
+     * @return `true` on success, `false` if the flush or the WAL sync failed
+     *         (errors are logged). A closed queue reports success.
+     */
+    bool flush()
+    {
+        if (!db_) {
+            return true;
+        }
+
+        auto sStatus = db_->Flush(rocksdb::FlushOptions());
+        if (!sStatus.ok()) {
+            spdlog::critical("[{:s}] rocksdb::DB::Flush() failed due to the issue [{:s}]",
+                             __FUNCTION__,
+                             sStatus.ToString());
+            return false;
+        }
+
+        sStatus = db_->SyncWAL();
+        if (!sStatus.ok()) {
+            spdlog::critical("[{:s}] rocksdb::DB::SyncWAL() failed due to the issue [{:s}]",
+                             __FUNCTION__,
+                             sStatus.ToString());
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * @brief Flushes and closes the database.
+     *
+     * After this call operations which need RocksDB (`enqueue()`, `get()`,
+     * `pop()`) return `false`; `empty()`, `size()` and repeated `close()`
+     * remain valid. The destructor calls `close()` automatically.
+     */
+    void close()
+    {
+        if (db_) {
+            flush();
+            db_.reset();
+        }
+    }
+
+    /**
      * @brief Flushes the database and closes it.
      *
      * Issues a `Flush()` and `SyncWAL()` before releasing the database handle.
@@ -241,11 +286,7 @@ public:
      */
     inline ~PersistentQueue()
     {
-        if (db_) {
-            db_->Flush(rocksdb::FlushOptions());
-            db_->SyncWAL();
-            db_.reset();
-        }
+        close();
     }
 
     PersistentQueue(const PersistentQueue&) = delete;
@@ -271,6 +312,12 @@ public:
      */
     bool enqueue(const Value_t& aValue)
     {
+        if (!db_) {
+            spdlog::critical("[{:s}] The queue is closed",
+                             __FUNCTION__);
+            return false;
+        }
+
         Serializer_t sSerializer{};
         std::size_t sBufferSize = QueueMaxElementSize;
         std::unique_ptr<char[]> sResult = sSerializer(aValue,
@@ -324,6 +371,12 @@ public:
      */
     bool get(Value_t& aValue)
     {
+        if (!db_) {
+            spdlog::critical("[{:s}] The queue is closed",
+                             __FUNCTION__);
+            return false;
+        }
+
         if (empty()) {
             return false;
         }
@@ -371,6 +424,12 @@ public:
      */
     bool pop()
     {
+        if (!db_) {
+            spdlog::critical("[{:s}] The queue is closed",
+                             __FUNCTION__);
+            return false;
+        }
+
         if (empty()) {
             return true;
         }
@@ -553,9 +612,6 @@ private:
                                                  sStrTail.size()));
         }
     }
-
-    /// @brief Path to the RocksDB database directory.
-    std::filesystem::path dbFile_;
 
     /// @brief Opened RocksDB handle.
     std::unique_ptr<rocksdb::DB> db_;

@@ -1,0 +1,21 @@
+# Build output
+build/
+install/
+out/
+cmake-build-*/
+
+# Test artifacts (RocksDB queue databases)
+*.db/
+fifo_queue*/
+header_test_file*
+
+# IDE / tooling
+.vscode/
+.idea/
+*.user
+compile_commands.json
+.cache/
+
+# OS
+.DS_Store
+Thumbs.db

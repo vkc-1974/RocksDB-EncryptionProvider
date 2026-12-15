@@ -23,8 +23,11 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 ## Setup `vcpkg`
 
 - `VCPKG_ROOT` should point to the vcpkg installation directory (e.g. `/home/vkc/Development/vcpkg`).
-- Install dependencies:
-  - `vcpkg install --triplet x64-linux rocksdb=11.14.0 spdlog=1.17.0 openssl=3.5.10 boost-serialization=1.92.0 boost-test=1.92.0 boost-program-options=1.92.0`
+- Dependencies are declared in `vcpkg.json` (manifest mode, versions pinned by
+  `builtin-baseline`). They are installed automatically when CMake is configured.
+- Optional manual install: `vcpkg install --triplet x64-linux`
+- Versions currently used by the baseline: RocksDB 11.14.0, spdlog 1.17.0,
+  OpenSSL 3.5.10, Boost 1.92.0 (serialization, test, program_options).
 
 ## Build notes
 
@@ -38,6 +41,14 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 > Note: the `linux` preset uses the `Unix Makefiles` generator. If the build
 > directory was created by an older preset with another generator (e.g. Ninja),
 > remove `build/linux` before configuring.
+
+### Sanitizers
+
+The `linux-asan` preset builds with AddressSanitizer and UndefinedBehaviorSanitizer:
+
+- `cmake --preset linux-asan`
+- `cmake --build --preset linux-asan --parallel "$(nproc)"`
+- `ctest --preset linux-asan`
 
 ## Documentation
 
@@ -54,6 +65,34 @@ treated as errors.
 ## Run Unit Tests
 
 - `ctest --test-dir build/linux -C Release`
+- Every Boost.Test suite is registered as a separate CTest test
+  (`ctest --test-dir build/linux -N` lists them).
+- One suite can be run directly, e.g.
+  `./build/bin/UnitTest_001 --run_test=Encryption_Header_Validation_test_suite`.
+
+## Encryption header
+
+- Format version 2 (1024-byte file prefix) contains: magic, version, flags,
+  master key id (SHA-256 of the master key), a random per-file key-wrap IV, the
+  wrapped per-file key, the per-file IV and an HMAC-SHA256 over the whole header.
+- The per-file key is wrapped with a random IV (no CTR keystream reuse), and any
+  header modification is detected as `Status::Corruption`.
+- The header is not bound to the file name: RocksDB creates files under a
+  temporary name and renames them, so the name is not stable associated data.
+- Version 1 headers (unversioned, unauthenticated) are no longer accepted;
+  databases created by older versions must be recreated or migrated.
+- Ciphertext data is still plain AES-CTR: data tampering is not detected, only
+  header tampering is.
+
+## Queue persistence format
+
+- FIFO counters (`meta:HEAD`, `meta:TAIL`) are stored as 8-byte big-endian
+  values.
+- `enqueue()` writes the value and both counters in a single synchronous
+  `rocksdb::WriteBatch`; `pop()` deletes the value and updates `HEAD` in a single
+  batch, so the queue state is crash-consistent.
+- Databases created before this change (native-endian counters) are not
+  compatible.
 
 ## Reader / Writer
 
@@ -77,3 +116,7 @@ treated as errors.
 
 - AES-CTR Encryption Provider is validated with unit tests.
 - Reader / Writer applications are under development / validated end to end.
+- The queue is crash-consistent (atomic batches, big-endian counters) and
+  covered by reopen/atomicity tests.
+- Not yet implemented: data authentication (AEAD), multi-threaded queue access,
+  queue database directory auto-creation in the CLI apps, and key rotation.

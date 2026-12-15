@@ -53,6 +53,16 @@ project("rocksdb-ep" VERSION 1.0.0)
 #
 option(ROCKSDB_EP_BUILD_DOCS "Build API documentation with Doxygen" OFF)
 
+#
+# Compiler warnings for the project's own targets (third-party headers are
+# included as system headers by the imported vcpkg targets)
+#
+if (MSVC)
+  add_compile_options(/W4)
+else()
+  add_compile_options(-Wall -Wextra)
+endif()
+
 set(A_MASK "*.a")
 set(LIB_MASK "*.lib")
 set(C_MASK "*.c")
