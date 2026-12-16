@@ -12,6 +12,7 @@
 #include <rocksdb/status.h>
 #include <openssl/evp.h>
 #include <openssl/aes.h>
+#include <openssl/crypto.h>
 
 /**
  * @file AESBlockCipher.h
@@ -48,7 +49,9 @@ namespace ROCKSDB_NAMESPACE {
  * and IVs, while the usage is a property of the call site.
  *
  * @note The blob is a plain value type; copying it copies the key material.
- *       No secure zeroisation is performed on destruction (yet).
+ *       On destruction and on `reset()` the backing buffer is wiped with
+ *       `OPENSSL_cleanse()`, so freed/stack memory no longer holds the key.
+ *       Each copy is wiped independently when it is destroyed.
  */
 class AESBlob
 {
@@ -219,14 +222,25 @@ public:
     AESBlob(AESBlob&&) = default;
     AESBlob& operator=(const AESBlob&) = default;
     AESBlob& operator=(AESBlob&&) = default;
+
+    /**
+     * @brief Wipes the backing buffer and destroys the blob.
+     *
+     * Uses `OPENSSL_cleanse()`, which is not optimised away by the compiler,
+     * so key/IV bytes do not survive in freed or stack memory.
+     */
+    inline ~AESBlob()
+    {
+        reset();
+    }
     /** @} */
 
     /**
-     * @brief Clears the blob: zeroes the whole buffer and resets the length.
+     * @brief Clears the blob: securely wipes the buffer and resets the length.
      */
     inline void reset()
     {
-        std::memset(body_.data(), 0, body_.size());
+        OPENSSL_cleanse(body_.data(), body_.size());
         length_ = 0;
     }
 
