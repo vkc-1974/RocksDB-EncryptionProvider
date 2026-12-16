@@ -31,6 +31,7 @@
 #undef CYCLIC_REOPEN_PERSISTENT_QUEUE_TESTS
 #undef ENCRYPTION_HEADER_VALIDATION_TESTS
 #undef PERSISTENT_QUEUE_ATOMICITY_TESTS
+#undef PERSISTENT_QUEUE_CREATE_TESTS
 
 
 /* Ok */
@@ -51,6 +52,8 @@
 #define ENCRYPTION_HEADER_VALIDATION_TESTS
 /* Ok */
 #define PERSISTENT_QUEUE_ATOMICITY_TESTS
+/* Ok */
+#define PERSISTENT_QUEUE_CREATE_TESTS
 
 /**
  * @file UnitTest_001.cpp
@@ -212,6 +215,9 @@ constexpr char TestFile_256[] = "fifo_queue.32.256.db";
 
 /// @brief Database path for queue atomicity/reopen tests.
 constexpr char TestFile_Atomicity[] = "fifo_queue.atomicity.db";
+
+/// @brief Database path for queue factory tests.
+constexpr char TestFile_Create[] = "fifo_queue.create.db";
 
 /// @brief 16-byte AES-128 test key.
 const std::string Key128 = "0123456789ABCDEF";
@@ -626,6 +632,25 @@ template <typename SerializerClass, typename DeserializerClass> void doCyclicSim
 }
 #endif //  SIMPLE_SERIALIZE_DESERIALIZE_TESTS
 
+/**
+ * @brief Opens a test queue through `PersistentQueue::create()`.
+ *
+ * @tparam Queue_t Queue type to create.
+ * @param[in] aDBFile Database path.
+ * @param[in] aKey    Master key or an empty blob.
+ *
+ * @return The opened queue; fails the test if creation failed.
+ */
+template <typename Queue_t>
+Queue_t OpenTestQueue(const std::filesystem::path& aDBFile,
+                      const ROCKSDB_NAMESPACE::AESBlob& aKey)
+{
+    auto sResult = Queue_t::create(aDBFile, aKey);
+    BOOST_REQUIRE_MESSAGE(sResult.has_value(),
+                          "Queue creation failed: [" << (sResult ? std::string() : sResult.error()) << "]");
+    return std::move(*sResult);
+}
+
 #ifdef SIMPLE_PERSISTENT_QUEUE_TESTS
 /**
  * @brief Single enqueue/get/pop cycle of an unencrypted `PersistentQueue`.
@@ -659,7 +684,7 @@ void doSimplePersistentQueueTest(const std::filesystem::path aDBFile)
     };
     TestData sTestDataResulting;
 
-    TestPersistentQueue_t sTestQueue(aDBFile, sEmptyKey);
+    TestPersistentQueue_t sTestQueue = OpenTestQueue<TestPersistentQueue_t>(aDBFile, sEmptyKey);
 
     BOOST_REQUIRE(sTestQueue.get(sTestDataResulting) == false);
     BOOST_REQUIRE(sTestQueue.pop() == true);
@@ -709,7 +734,7 @@ void doCyclicSimplePersistentQueueTest(const std::filesystem::path aDBFile)
     sEmptyKey.reset();
 
     TestData sTestDataResulting;
-    TestPersistentQueue_t sTestQueue(aDBFile, sEmptyKey);
+    TestPersistentQueue_t sTestQueue = OpenTestQueue<TestPersistentQueue_t>(aDBFile, sEmptyKey);
 
     BOOST_REQUIRE(sTestQueue.empty() == true);
     BOOST_REQUIRE(sTestQueue.get(sTestDataResulting) == false);
@@ -779,7 +804,7 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 
     {
         TestData sTestDataResulting;
-        TestPersistentQueue_t sTestQueue(aDBFile, aKey);
+        TestPersistentQueue_t sTestQueue = OpenTestQueue<TestPersistentQueue_t>(aDBFile, aKey);
 
         BOOST_REQUIRE(std::filesystem::exists(aDBFile, sErrorCode) == true);
 
@@ -799,7 +824,7 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 
     {
         TestData sTestDataResulting;
-        TestPersistentQueue_t sTestQueue(aDBFile, aKey);
+        TestPersistentQueue_t sTestQueue = OpenTestQueue<TestPersistentQueue_t>(aDBFile, aKey);
 
         BOOST_REQUIRE(sTestQueue.empty() == false);
 
@@ -950,6 +975,7 @@ public:
         std::filesystem::remove_all(TestFile_192, sErrorCode);
         std::filesystem::remove_all(TestFile_256, sErrorCode);
         std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+        std::filesystem::remove_all(TestFile_Create, sErrorCode);
     }
 
     /**
@@ -962,6 +988,7 @@ public:
         std::filesystem::remove_all(TestFile_192, sErrorCode);
         std::filesystem::remove_all(TestFile_256, sErrorCode);
         std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+        std::filesystem::remove_all(TestFile_Create, sErrorCode);
     }
 };
 
@@ -1799,7 +1826,7 @@ BOOST_AUTO_TEST_CASE(test_case_001)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
 
         for (const auto& sValue: TestArray) {
             BOOST_REQUIRE(sQueue.enqueue(sValue) == true);
@@ -1807,7 +1834,7 @@ BOOST_AUTO_TEST_CASE(test_case_001)
     }
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE_EQUAL(sQueue.size(), TestArraySize);
 
         TestData sValue;
@@ -1822,7 +1849,7 @@ BOOST_AUTO_TEST_CASE(test_case_001)
     }
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE_EQUAL(sQueue.size(), TestArraySize - 5 + 2);
 
         TestData sValue;
@@ -1856,7 +1883,7 @@ BOOST_AUTO_TEST_CASE(test_case_002)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == true);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[2]) == true);
@@ -1868,7 +1895,7 @@ BOOST_AUTO_TEST_CASE(test_case_002)
     }
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE_EQUAL(sQueue.size(), 2);
 
         TestData sValue;
@@ -1897,7 +1924,7 @@ BOOST_AUTO_TEST_CASE(test_case_003)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
 
         TestData sValue;
@@ -1907,7 +1934,7 @@ BOOST_AUTO_TEST_CASE(test_case_003)
     }
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.empty() == true);
         BOOST_REQUIRE_EQUAL(sQueue.size(), 0);
 
@@ -1935,7 +1962,7 @@ BOOST_AUTO_TEST_CASE(test_case_004)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
     }
 
@@ -1953,12 +1980,9 @@ BOOST_AUTO_TEST_CASE(test_case_004)
         BOOST_REQUIRE(sStatus.ok());
     }
 
-    const auto sTryOpen = [&sEmptyKey]() {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
-        (void)sQueue;
-    };
-
-    BOOST_REQUIRE_THROW(sTryOpen(), std::runtime_error);
+    const auto sResult = AtomicityQueue_t::create(TestFile_Atomicity, sEmptyKey);
+    BOOST_REQUIRE(sResult.has_value() == false);
+    BOOST_REQUIRE(sResult.error().find("malformed") != std::string::npos);
 
     std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
 }
@@ -1975,7 +1999,7 @@ BOOST_AUTO_TEST_CASE(test_case_005)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
 
         sQueue.close();
@@ -1992,7 +2016,7 @@ BOOST_AUTO_TEST_CASE(test_case_005)
     }
 
     {
-        AtomicityQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE_EQUAL(sQueue.size(), 1);
 
         TestData sValue;
@@ -2018,7 +2042,7 @@ BOOST_AUTO_TEST_CASE(test_case_006)
     ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
 
     {
-        FailingQueue_t sQueue{TestFile_Atomicity, sEmptyKey};
+        FailingQueue_t sQueue = OpenTestQueue<FailingQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
 
         TestData sValue;
@@ -2036,4 +2060,116 @@ BOOST_AUTO_TEST_CASE(test_case_006)
 
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  PERSISTENT_QUEUE_ATOMICITY_TESTS
+// ======================================================================
+
+// ======================================================================
+#ifdef PERSISTENT_QUEUE_CREATE_TESTS
+BOOST_FIXTURE_TEST_SUITE(PersistentQueue_Create_test_suite,
+                         TestSuiteFixture_PersistentQueue);
+
+namespace
+{
+using CreateQueue_t = PersistentQueue<TestData,
+                                      Serializer,
+                                      Deserializer,
+                                      PersistentQueueLimits::RocksDBMaxRawDataSize,
+                                      PersistentQueueLimits::RecomendedAlignment>;
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_case_001)
+{
+    //
+    // An unsupported master key length is reported as an error result without
+    // throwing and without touching the database path
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Create, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sBadKey;
+    sBadKey.setLength(12);
+
+    const auto sResult = CreateQueue_t::create(TestFile_Create, sBadKey);
+    BOOST_REQUIRE(sResult.has_value() == false);
+    BOOST_REQUIRE(sResult.error().find("key") != std::string::npos);
+    BOOST_REQUIRE(std::filesystem::exists(TestFile_Create, sErrorCode) == false);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_002)
+{
+    //
+    // A database open failure is returned as an error message, not an
+    // exception
+    //
+    const std::filesystem::path sMissingParent =
+        std::filesystem::path("fifo_queue_create_missing") / "queue.db";
+
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(sMissingParent.parent_path(), sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    const auto sResult = CreateQueue_t::create(sMissingParent, sEmptyKey);
+
+    BOOST_REQUIRE(sResult.has_value() == false);
+    BOOST_REQUIRE(sResult.error().find("DB::Open") != std::string::npos);
+
+    std::filesystem::remove_all(sMissingParent.parent_path(), sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_003)
+{
+    //
+    // Opening an encrypted queue with a different master key fails during
+    // create() and is reported as an error result
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Create, sErrorCode);
+
+    {
+        auto sResult = CreateQueue_t::create(TestFile_Create,
+                                             ROCKSDB_NAMESPACE::AESBlob(Key128));
+        BOOST_REQUIRE(sResult.has_value() == true);
+        BOOST_REQUIRE((*sResult).enqueue(TestArray[0]) == true);
+    }
+
+    const auto sResult = CreateQueue_t::create(TestFile_Create,
+                                               ROCKSDB_NAMESPACE::AESBlob(Key192));
+    BOOST_REQUIRE(sResult.has_value() == false);
+    BOOST_REQUIRE(sResult.error().empty() == false);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_004)
+{
+    //
+    // A queue obtained from create() can be moved; the moved-from object stays
+    // safely closed and destructible, and the moved queue keeps its data
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Create, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    auto sResult = CreateQueue_t::create(TestFile_Create, sEmptyKey);
+    BOOST_REQUIRE(sResult.has_value() == true);
+
+    CreateQueue_t sQueue = std::move(*sResult);
+    BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+
+    TestData sValue;
+    BOOST_REQUIRE((*sResult).get(sValue) == false);
+    BOOST_REQUIRE((*sResult).pop() == false);
+    BOOST_REQUIRE((*sResult).enqueue(TestArray[1]) == false);
+    BOOST_REQUIRE((*sResult).flush() == true);
+
+    sQueue.close();
+
+    auto sReopened = CreateQueue_t::create(TestFile_Create, sEmptyKey);
+    BOOST_REQUIRE(sReopened.has_value() == true);
+    BOOST_REQUIRE_EQUAL((*sReopened).size(), 1);
+    BOOST_REQUIRE((*sReopened).get(sValue) == true);
+    BOOST_REQUIRE(sValue.field1_ == TestArray[0].field1_);
+    BOOST_REQUIRE((*sReopened).pop() == true);
+    BOOST_REQUIRE((*sReopened).empty() == true);
+}
+
+BOOST_AUTO_TEST_SUITE_END();
+#endif //  PERSISTENT_QUEUE_CREATE_TESTS
 // ======================================================================

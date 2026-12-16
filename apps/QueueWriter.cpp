@@ -45,7 +45,16 @@ int main(int argc, char* argv[])
                                     Alignment>;
 
     {
-        Queue_t sQueue(sQueuePath, sKey);
+        auto sQueueResult = Queue_t::create(sQueuePath, sKey);
+        if (!sQueueResult) {
+            spdlog::critical("[{0:s}] Failed to open the persistence queue [{1:s}]: [{2:s}]",
+                             __FUNCTION__,
+                             sQueuePath.string(),
+                             sQueueResult.error());
+            return 1;
+        }
+
+        Queue_t& sQueue = *sQueueResult;
         for (int sIdx = 0; sIdx < sMessages; sIdx++) {
             PersistenceQueueMessage sMessage;
             sMessage.field1_ = "message-";

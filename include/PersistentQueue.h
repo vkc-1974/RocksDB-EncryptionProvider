@@ -1,6 +1,7 @@
 #pragma once
 
 #include <concepts>
+#include <expected>
 #include <memory>
 #include <iostream>
 #include <string>
@@ -132,7 +133,7 @@ concept ValidDeserializer = requires(D aD,
  * unexpected size is rejected as corruption.
  *
  * @par Encryption
- * If a non-empty master key is passed to the constructor, the RocksDB
+ * If a non-empty master key is passed to `create()`, the RocksDB
  * environment is wrapped with `AES_CTR_EncryptionProvider`, thus all files of
  * the database are encrypted with AES-CTR.
  *
@@ -188,7 +189,7 @@ public:
 public:
 
     /**
-     * @brief Opens (or creates) the queue database.
+     * @brief Opens (or creates) the queue database without throwing.
      *
      * Opens the RocksDB database at @p aDBFile, loads the FIFO counters from
      * it and immediately persists them (so the database is created even for an
@@ -199,59 +200,17 @@ public:
      * @param[in] aKey    Master encryption key (16/24/32 bytes) or an empty
      *                    blob to disable encryption.
      *
-     * @throws std::runtime_error if the key length is unsupported, the
-     *         database cannot be opened or the counters cannot be persisted.
+     * @return `std::expected` holding the opened queue on success, or a
+     *         human-readable error message if the key length is unsupported,
+     *         the database cannot be opened, the counters cannot be read or
+     *         are malformed, or the counters cannot be persisted.
+     *
+     * @note No handle is left open on failure: the database is owned by a
+     *       local pointer until every initialization step succeeds.
      */
-    inline PersistentQueue(const std::filesystem::path& aDBFile,
-                           const ROCKSDB_NAMESPACE::AESBlob& aKey)
-        : db_(),
-          head_(1),
-          tail_(1)
-    {
-        ///// if (DataAlignment % ROCKSDB_NAMESPACE::AESBlockCipher::BlockSizeValue()) {
-        /////     throw std::runtime_error(std::format("{0:s} Unexpected/unsupported data alignment, "
-        /////                                          "[{1:d}] is passed but [{2:d}] is expected",
-        /////                                          __FUNCTION__,
-        /////                                          DataAlignment,
-        /////                                          ROCKSDB_NAMESPACE::AESBlockCipher::BlockSizeValue()));
-        ///// }
-
-        rocksdb::Options sOptions;
-        sOptions.create_if_missing = true;
-
-        if (!aKey.empty()) {
-            if (ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.getLength(),
-                                                           ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key) == false) {
-                throw std::runtime_error(std::format("{0:s} Unexpected/unsupported key length, "
-                                                     "[{1:d}] is passed but",
-                                                     __FUNCTION__,
-                                                     aKey.getLength()));
-            }
-            auto sEncryptionProvider = std::make_shared<ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider>(aKey);
-            auto sBaseEnv = ROCKSDB_NAMESPACE::Env::Default();
-            auto sEncryptedEnv = ROCKSDB_NAMESPACE::NewEncryptedEnv(sBaseEnv, sEncryptionProvider);
-            sOptions.env = sEncryptedEnv;
-            ///// sOptions.env = ROCKSDB_NAMESPACE::Env::Default();
-            sOptions.compression = rocksdb::kNoCompression;
-        }
-
-        //
-        // Open RocksDB
-        auto sStatus = rocksdb::DB::Open(sOptions, aDBFile.string(), &db_);
-        if (!sStatus.ok()) {
-             throw std::runtime_error(std::format("{0:s} rocksdb::DB::Open(\"{1:s}\") failed "
-                                                 "due to the issue [{2:s}]",
-                                                 __FUNCTION__,
-                                                  aDBFile.string(),
-                                                  sStatus.ToString()));
-        }
-        //
-        // Load state from RocksDB
-        loadCounters();
-        //
-        // Force to create the DB
-        saveCounters();
-    }
+    static std::expected<PersistentQueue, std::string> create(
+        const std::filesystem::path& aDBFile,
+        const ROCKSDB_NAMESPACE::AESBlob& aKey);
 
     /**
      * @brief Flushes the database and synchronises the WAL.
@@ -312,7 +271,7 @@ public:
     }
 
     PersistentQueue(const PersistentQueue&) = delete;
-    PersistentQueue(PersistentQueue&&) = delete;
+    PersistentQueue(PersistentQueue&&) noexcept = default;
     PersistentQueue& operator=(const PersistentQueue&) = delete;
     PersistentQueue& operator=(PersistentQueue&&) = delete;
 
@@ -528,6 +487,9 @@ public:
 
 private:
 
+    /// @brief Constructs a closed queue; used internally by `create()`.
+    PersistentQueue() = default;
+
     /// @brief RocksDB key of the head counter.
     static constexpr char HeadCounterKey[] = "meta:HEAD";
 
@@ -590,75 +552,100 @@ private:
     /**
      * @brief Persists the `HEAD` and `TAIL` counters atomically.
      *
-     * Used to create the counters for a fresh database (the constructor).
+     * Used while initializing a fresh database.
      *
-     * @throws std::runtime_error if the write fails.
+     * @param[in]  aDB     Opened RocksDB handle.
+     * @param[in]  aHead   Head counter value.
+     * @param[in]  aTail   Tail counter value.
+     * @param[out] aError  Error message set on failure.
+     *
+     * @return `true` on success, `false` if the write fails.
      */
-    void saveCounters() const
+    static bool saveCounters(rocksdb::DB& aDB,
+                             const Key_t aHead,
+                             const Key_t aTail,
+                             std::string& aError)
     {
         rocksdb::WriteBatch sBatch;
-        sBatch.Put(HeadCounterKey, encodeCounter(head_));
-        sBatch.Put(TailCounterKey, encodeCounter(tail_));
+        sBatch.Put(HeadCounterKey, encodeCounter(aHead));
+        sBatch.Put(TailCounterKey, encodeCounter(aTail));
 
         rocksdb::WriteOptions sOptions;
         sOptions.sync = true;
-        auto sStatus = db_->Write(sOptions, &sBatch);
+        auto sStatus = aDB.Write(sOptions, &sBatch);
         if (!sStatus.ok()) {
-            throw std::runtime_error(std::format("{0:s} rocksdb::DB::Write(\"{1:s}\"/\"{2:s}\") failed due to the issue [{3:s}]",
-                                                 __FUNCTION__,
-                                                 HeadCounterKey,
-                                                 TailCounterKey,
-                                                 sStatus.ToString()));
+            aError = std::format("[{0:s}] rocksdb::DB::Write(\"{1:s}\"/\"{2:s}\") failed due to the issue [{3:s}]",
+                                 __FUNCTION__,
+                                 HeadCounterKey,
+                                 TailCounterKey,
+                                 sStatus.ToString());
+            return false;
         }
+
+        return true;
     }
 
     /**
      * @brief Loads the `HEAD` and `TAIL` counters from RocksDB.
      *
-     * Missing counters (a fresh database) are ignored, leaving the current
+     * Missing counters (a fresh database) are ignored, leaving the output
      * values in place. Counters are decoded from a fixed-size big-endian
      * representation, so the on-disk format does not depend on the platform
      * endianness.
      *
-     * @throws std::runtime_error if a read fails with an error other than
-     *         "not found", or if a stored counter has an unexpected size.
+     * @param[in]  aDB     Opened RocksDB handle.
+     * @param[out] aHead   Decoded head counter; untouched on failure.
+     * @param[out] aTail   Decoded tail counter; untouched on failure.
+     * @param[out] aError  Error message set on failure.
+     *
+     * @return `true` on success, `false` if a read fails with an error other
+     *         than "not found" or if a stored counter has an unexpected size.
      */
-    void loadCounters()
+    static bool loadCounters(rocksdb::DB& aDB,
+                             Key_t& aHead,
+                             Key_t& aTail,
+                             std::string& aError)
     {
         std::string sStrHead;
         std::string sStrTail;
 
-        auto sStatus = db_->Get(rocksdb::ReadOptions(), HeadCounterKey, &sStrHead);
+        auto sStatus = aDB.Get(rocksdb::ReadOptions(), HeadCounterKey, &sStrHead);
         if (!sStatus.ok()) {
             if (!sStatus.IsNotFound()) {
-                throw std::runtime_error(std::format("{0:s} rocksdb::DB::Get(\"{1:s}\") failed due to the issue [{2:s}]",
-                                                     __FUNCTION__,
-                                                     HeadCounterKey,
-                                                     sStatus.ToString()));
+                aError = std::format("[{0:s}] rocksdb::DB::Get(\"{1:s}\") failed due to the issue [{2:s}]",
+                                     __FUNCTION__,
+                                     HeadCounterKey,
+                                     sStatus.ToString());
+                return false;
             }
-        } else if (!decodeCounter(sStrHead, head_)) {
-            throw std::runtime_error(std::format("{0:s} malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
-                                                 __FUNCTION__,
-                                                 HeadCounterKey,
-                                                 sizeof(Key_t),
-                                                 sStrHead.size()));
+        } else if (!decodeCounter(sStrHead, aHead)) {
+            aError = std::format("[{0:s}] malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
+                                 __FUNCTION__,
+                                 HeadCounterKey,
+                                 sizeof(Key_t),
+                                 sStrHead.size());
+            return false;
         }
 
-        sStatus = db_->Get(rocksdb::ReadOptions(), TailCounterKey, &sStrTail);
+        sStatus = aDB.Get(rocksdb::ReadOptions(), TailCounterKey, &sStrTail);
         if (!sStatus.ok()) {
             if (!sStatus.IsNotFound()) {
-                throw std::runtime_error(std::format("{0:s} rocksdb::DB::Get(\"{1:s}\") failed due to the issue [{2:s}]",
-                                                     __FUNCTION__,
-                                                     TailCounterKey,
-                                                     sStatus.ToString()));
+                aError = std::format("[{0:s}] rocksdb::DB::Get(\"{1:s}\") failed due to the issue [{2:s}]",
+                                     __FUNCTION__,
+                                     TailCounterKey,
+                                     sStatus.ToString());
+                return false;
             }
-        } else if (!decodeCounter(sStrTail, tail_)) {
-            throw std::runtime_error(std::format("{0:s} malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
-                                                 __FUNCTION__,
-                                                 TailCounterKey,
-                                                 sizeof(Key_t),
-                                                 sStrTail.size()));
+        } else if (!decodeCounter(sStrTail, aTail)) {
+            aError = std::format("[{0:s}] malformed \"{1:s}\" counter, expected [{2:d}] bytes but got [{3:d}]",
+                                 __FUNCTION__,
+                                 TailCounterKey,
+                                 sizeof(Key_t),
+                                 sStrTail.size());
+            return false;
         }
+
+        return true;
     }
 
     /// @brief Opened RocksDB handle.
@@ -670,3 +657,76 @@ private:
     /// @brief Position one past the last (newest) element.
     Key_t tail_ = 1;
 };
+
+/**
+ * @brief Opens (or creates) a persistent FIFO queue.
+ *
+ * See `PersistentQueue::create()` for the parameters and error conditions.
+ *
+ * @tparam T               Queue element type.
+ * @tparam Serializer      Serializer type.
+ * @tparam Deserializer    Deserializer type.
+ * @tparam MaxRawDataSize  Maximum serialized element size.
+ * @tparam AlgnmentValue   Alignment passed to serializer/deserializer.
+ */
+template <typename T,
+          typename Serializer,
+          typename Deserializer,
+          std::size_t MaxRawDataSize,
+          std::size_t AlgnmentValue>
+requires ValidSerializer<Serializer, T> && ValidDeserializer<Deserializer, T>
+std::expected<PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlgnmentValue>, std::string>
+PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlgnmentValue>::create(
+    const std::filesystem::path& aDBFile,
+    const ROCKSDB_NAMESPACE::AESBlob& aKey)
+{
+    if (!aKey.empty() &&
+        ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.getLength(),
+                                                   ROCKSDB_NAMESPACE::AESBlob::BlobUsage::Key) == false) {
+        return std::unexpected(std::format("[{0:s}] Unsupported key length [{1:d}]",
+                                           __FUNCTION__,
+                                           aKey.getLength()));
+    }
+
+    rocksdb::Options sOptions;
+    sOptions.create_if_missing = true;
+
+    if (!aKey.empty()) {
+        auto sEncryptionProvider = std::make_shared<ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider>(aKey);
+        auto sBaseEnv = ROCKSDB_NAMESPACE::Env::Default();
+        auto sEncryptedEnv = ROCKSDB_NAMESPACE::NewEncryptedEnv(sBaseEnv, sEncryptionProvider);
+        sOptions.env = sEncryptedEnv;
+        sOptions.compression = rocksdb::kNoCompression;
+    }
+
+    //
+    // Open RocksDB into a local handle, so every failure returns without
+    // leaving an open database behind
+    std::unique_ptr<rocksdb::DB> sDB;
+    auto sStatus = rocksdb::DB::Open(sOptions, aDBFile.string(), &sDB);
+    if (!sStatus.ok()) {
+        return std::unexpected(std::format("[{0:s}] rocksdb::DB::Open(\"{1:s}\") failed due to the issue [{2:s}]",
+                                           __FUNCTION__,
+                                           aDBFile.string(),
+                                           sStatus.ToString()));
+    }
+
+    Key_t sHead = 1;
+    Key_t sTail = 1;
+    std::string sError;
+
+    if (loadCounters(*sDB, sHead, sTail, sError) == false) {
+        return std::unexpected(std::move(sError));
+    }
+
+    if (saveCounters(*sDB, sHead, sTail, sError) == false) {
+        return std::unexpected(std::move(sError));
+    }
+
+    PersistentQueue sQueue;
+    sQueue.db_ = std::move(sDB);
+    sQueue.head_ = sHead;
+    sQueue.tail_ = sTail;
+
+    return sQueue;
+}

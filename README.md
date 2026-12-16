@@ -128,6 +128,9 @@ treated as errors.
 - AES-CTR Encryption Provider is validated with unit tests, including NIST
   SP 800-38A known-answer vectors for AES-128/192/256-CTR.
 - Reader / Writer applications are under development / validated end to end.
+- `PersistentQueue::create()` returns `std::expected<PersistentQueue, std::string>`,
+  so opening/creating a queue never throws on key, database or counter errors;
+  applications report the error message and exit cleanly.
 - `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a
   failed read/deserialization (`Error`); `QueueReader` exits with code `2` on
   such an error instead of looping.
