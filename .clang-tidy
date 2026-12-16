@@ -1,0 +1,29 @@
+# Conservative static-analysis configuration for the project.
+# Enable additional checks explicitly when they are known to be clean on the
+# codebase; warnings are intentionally not treated as errors yet.
+Checks: >
+  -*,
+  bugprone-dangling-handle,
+  bugprone-macro-parentheses,
+  bugprone-sizeof-expression,
+  bugprone-string-constructor,
+  bugprone-use-after-move,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-deadcode.*,
+  clang-analyzer-nullability.*,
+  clang-analyzer-security.*,
+  clang-analyzer-unix.*,
+  clang-analyzer-valist.*,
+  cppcoreguidelines-pro-type-const-cast,
+  misc-definitions-in-headers,
+  performance-move-const-arg,
+  performance-unnecessary-copy-initialization,
+  readability-redundant-control-flow,
+  readability-redundant-smartptr-get,
+  readability-redundant-string-cstr,
+  readability-simplify-boolean-expr
+WarningsAsErrors: ''
+HeaderFilterRegex: '(include|src|apps|tests)/.*'
+FormatStyle: file
+

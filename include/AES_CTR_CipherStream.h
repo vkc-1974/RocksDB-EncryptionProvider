@@ -1,10 +1,11 @@
 #pragma once
 
-#include <cstdlib>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <rocksdb/env_encryption.h>
 #include <rocksdb/status.h>
-#include <openssl/evp.h>
-#include <openssl/aes.h>
 #include "AESBlockCipher.h"
 
 /**
@@ -18,8 +19,6 @@
 
 namespace ROCKSDB_NAMESPACE
 {
-class AES_CTR_EncryptionProvider;
-
 /**
  * @brief AES-CTR cipher stream with random access at block level.
  *
@@ -133,84 +132,20 @@ protected:
     Status DecryptBlock(uint64_t aBlockIndex, char* aData, char* aScratch) override;
 
 private:
-
-    /// @brief Direction of the cipher operation.
-    enum class EncryptType: int
-    {
-        Decrypt = 0,  /**< Decryption (OpenSSL `EVP_CipherInit` `enc` == 0). */
-        Encrypt = 1   /**< Encryption (OpenSSL `EVP_CipherInit` `enc` == 1). */
-    };
-
-    /**
-     * @brief Returns the cipher block size as a constant expression.
-     *
-     * @return `AES_BLOCK_SIZE` (16) bytes.
-     */
-    static constexpr size_t BlockSizeValue()
-    {
-        return AES_BLOCK_SIZE;
-    }
-
-    /**
-     * @brief Reads a 64-bit big-endian value.
-     *
-     * @param[in] aSrc Pointer to 8 bytes.
-     *
-     * @return Decoded value in host byte order.
-     */
-    static uint64_t GetBigEndian64(const unsigned char* aSrc);
-
-    /**
-     * @brief Writes a 64-bit value in big-endian order.
-     *
-     * @param[in] aValue Value to encode.
-     * @param[out] aDst  Pointer to the destination (8 bytes).
-     */
-    static void PutBigEndian64(const uint64_t aValue, unsigned char* aDst);
-
-    /**
-     * @brief Encrypts/decrypts a buffer with an explicit key, IV and offset.
-     *
-     * This is the core routine used both by the stream itself and by the
-     * encryption provider to wrap/unwrap per-file keys.
-     *
-     * @param[in]     aKey            AES key (16/24/32 bytes).
-     * @param[in]     aInitialIVHigh  High 64 bits of the initial counter.
-     * @param[in]     aInitialIVLow   Low 64 bits of the initial counter.
-     * @param[in]     aFileOffset     Offset of @p aData in the stream.
-     * @param[in,out] aData           Data buffer.
-     * @param[in]     aDataSize       Number of bytes in @p aData.
-     * @param[in]     aEncryptType    Operation direction.
-     *
-     * @return `Status::OK()` on success, `Status::InvalidArgument()` for an
-     *         unsupported key length, or an error `Status` on OpenSSL failure
-     *         or an unexpected output size.
-     *
-     * @note Full blocks are processed in chunks that fit into OpenSSL's `int`
-     *       length parameter, so buffers larger than `INT_MAX` are supported.
-     */
-    static Status Cipher(const AESBlob& aKey,
-                         const uint64_t aInitialIVHigh,
-                         const uint64_t aInitialIVLow,
-                         const uint64_t aFileOffset,
-                         unsigned char* aData,
-                         const size_t aDataSize,
-                         const EncryptType aEncryptType);
-
     /**
      * @brief Encrypts/decrypts a buffer at the given offset.
      *
-     * @param[in]     aFileOffset  Offset from the beginning of the stream.
-     * @param[in,out] aData        Data buffer.
-     * @param[in]     aDataSize    Number of bytes in @p aData.
-     * @param[in]     aEncryptType Operation direction.
+     * @param[in]     aFileOffset Offset from the beginning of the stream.
+     * @param[in,out] aData       Data buffer.
+     * @param[in]     aDataSize   Number of bytes in @p aData.
+     * @param[in]     aEncrypt    `true` for encryption, `false` for decryption.
      *
      * @return `Status::OK()` on success, an error `Status` on failure.
      */
-    Status Cipher(const uint64_t aFileOffset,
+    Status Cipher(uint64_t aFileOffset,
                   char* aData,
-                  const size_t aDataSize,
-                  const EncryptType aEncryptType) const;
+                  size_t aDataSize,
+                  bool aEncrypt) const;
 
     /// @brief File key used by the stream.
     AESBlob key_;
@@ -219,12 +154,10 @@ private:
     AESBlob iv_;
 
     /// @brief High 64 bits of the initial counter (big-endian decoded).
-    const uint64_t initialIVHigh_;
+    std::uint64_t initialIVHigh_ = 0;
 
     /// @brief Low 64 bits of the initial counter (big-endian decoded).
-    const uint64_t initialIVLow_;
-
-    friend class AES_CTR_EncryptionProvider;
+    std::uint64_t initialIVLow_ = 0;
 };
 
 /// @brief Owning pointer to a RocksDB `BlockAccessCipherStream`.
@@ -236,4 +169,4 @@ using AES_CTR_CipherStreamPtr_t = std::unique_ptr<AES_CTR_CipherStream>;
 /// @brief Shared pointer to `AES_CTR_CipherStream`.
 using AES_CTR_CipherStreamSptr_t = std::shared_ptr<AES_CTR_CipherStream>;
 
-} //  namespase ROCKSDB_NAMESPACE
+} // namespace ROCKSDB_NAMESPACE

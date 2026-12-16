@@ -1,0 +1,8 @@
+# OpenSSL keeps thread-local error and random-generator state allocated on
+# RocksDB's long-lived background worker threads (created by Env::Default()).
+# Those threads are not torn down with every database and do not run OpenSSL's
+# thread-local destructors before LeakSanitizer checks at process exit, so the
+# allocations are reported as leaks even though they are bounded per worker
+# thread and not owned by the project.
+leak:OSSL_ERR_STATE_new
+leak:rand_new_drbg

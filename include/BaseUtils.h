@@ -1,9 +1,13 @@
 #pragma once
 #include <chrono>
-#include <iostream>
-#include <sstream>
+#include <cstddef>
 #include <ctime>
+#include <format>
 #include <iomanip>
+#include <ios>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <boost/serialization/serialization.hpp>
 #include <boost/serialization/string.hpp>
 #include <boost/serialization/vector.hpp>
@@ -35,10 +39,23 @@ namespace utils
 inline void alignStream(std::stringstream& aStream,
                         const std::size_t aAlignment)
 {
-    const std::size_t sCurrentSize = aStream.str().size();
-    const std::size_t sPadding = (aAlignment - (sCurrentSize % aAlignment)) % aAlignment;
-    for (size_t sIdx = 0; sIdx < sPadding; sIdx++) {
-        aStream.put(0);
+    if (aAlignment == 0) {
+        throw std::invalid_argument(
+            std::format("[{0:s}] Alignment must be greater than 0", __FUNCTION__));
+    }
+
+    const std::streampos sPosition = aStream.tellp();
+    if (sPosition < std::streampos(0)) {
+        throw std::runtime_error(
+            std::format("[{0:s}] Failed to determine the current stream position",
+                        __FUNCTION__));
+    }
+
+    const std::size_t sCurrentSize = static_cast<std::size_t>(sPosition);
+    const std::size_t sPadding =
+        (aAlignment - (sCurrentSize % aAlignment)) % aAlignment;
+    for (std::size_t sIdx = 0; sIdx < sPadding; sIdx++) {
+        aStream.put('\0');
     }
 }
 

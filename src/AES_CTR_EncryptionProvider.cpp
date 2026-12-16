@@ -1,57 +1,76 @@
-#include <cstring>
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <spdlog/spdlog.h>
-#include <openssl/rand.h>
-#include <openssl/hmac.h>
-#include <openssl/sha.h>
 #include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
+#include <openssl/sha.h>
 #include "AES_CTR_EncryptionProvider.h"
+#include "AES_CTR_Internal.h"
 
 namespace ROCKSDB_NAMESPACE
 {
-
-namespace
+AES_CTR_EncryptionProvider::AES_CTR_EncryptionProvider(
+    const AESBlob& aKey,
+    const AES_EncryptionProviderOptions& aOptions)
+    : options_(aOptions),
+      key_(aKey),
+      keyId_(aOptions.keyId.value_or(ComputeKeyId(aKey)))
 {
-/**
- * @brief Reads a 32-bit big-endian value.
- *
- * @param[in] aSrc Pointer to 4 bytes.
- *
- * @return Decoded value.
- */
-std::uint32_t ReadBigEndian32(const char* aSrc)
-{
-    return (static_cast<std::uint32_t>(static_cast<unsigned char>(aSrc[0])) << 24) |
-           (static_cast<std::uint32_t>(static_cast<unsigned char>(aSrc[1])) << 16) |
-           (static_cast<std::uint32_t>(static_cast<unsigned char>(aSrc[2])) << 8) |
-           (static_cast<std::uint32_t>(static_cast<unsigned char>(aSrc[3])));
 }
 
-/**
- * @brief Writes a 32-bit value in big-endian order.
- *
- * @param[in]  aValue Value to encode.
- * @param[out] aDst   Pointer to the destination (4 bytes).
- */
-void WriteBigEndian32(const std::uint32_t aValue, char* aDst)
+std::expected<std::shared_ptr<AES_CTR_EncryptionProvider>, std::string>
+AES_CTR_EncryptionProvider::Create(const AESBlob& aKey,
+                                   const AES_EncryptionProviderOptions& aOptions)
 {
-    aDst[0] = static_cast<char>((aValue >> 24) & 0xFF);
-    aDst[1] = static_cast<char>((aValue >> 16) & 0xFF);
-    aDst[2] = static_cast<char>((aValue >> 8) & 0xFF);
-    aDst[3] = static_cast<char>(aValue & 0xFF);
-}
-} // namespace
-
-AES_CTR_EncryptionProvider::AES_CTR_EncryptionProvider(const AESBlob& aKey)
-    : key_(aKey),
-      keyId_(ComputeKeyId(aKey))
-{
-    if (AESBlob::ValidateLength(key_.getLength(), AESBlob::BlobUsage::Key) == false) {
-        throw std::runtime_error(std::format("[{0:s}] improper/unsupported key length [{1:d}]",
-                                             __FUNCTION__,
-                                             key_.getLength()));
+    if (aOptions.cipher != AES_EncryptionCipher::AES_CTR) {
+        return std::unexpected(std::format(
+            "[{0:s}] Unsupported encryption cipher [{1:d}], only AES_CTR is supported",
+            __FUNCTION__,
+            static_cast<int>(aOptions.cipher)));
     }
+
+    if (AESBlob::ValidateLength(aKey.getLength(), AESBlob::BlobUsage::Key) == false) {
+        return std::unexpected(std::format(
+            "[{0:s}] Unsupported key length [{1:d}]",
+            __FUNCTION__,
+            aKey.getLength()));
+    }
+
+    const std::size_t sMinimumPrefixLength = MinimumPrefixLength(
+        aKey.getLength(),
+        aOptions.authenticate);
+    if (aOptions.prefixLength < sMinimumPrefixLength) {
+        return std::unexpected(std::format(
+            "[{0:s}] Prefix length [{1:d}] is too small, expected at least [{2:d}] bytes",
+            __FUNCTION__,
+            aOptions.prefixLength,
+            sMinimumPrefixLength));
+    }
+
+    try {
+        std::shared_ptr<AES_CTR_EncryptionProvider> sProvider(
+            new AES_CTR_EncryptionProvider(aKey, aOptions));
+        return sProvider;
+    } catch (const std::exception& aException) {
+        return std::unexpected(std::format(
+            "[{0:s}] Failed to create encryption provider: [{1:s}]",
+            __FUNCTION__,
+            aException.what()));
+    } catch (...) {
+        return std::unexpected(std::format(
+            "[{0:s}] Failed to create encryption provider: unknown exception",
+            __FUNCTION__));
+    }
+}
+
+std::size_t AES_CTR_EncryptionProvider::MinimumPrefixLength(
+    const std::size_t aKeyLength,
+    const bool aAuthenticate)
+{
+    return EncryptionHeaderFixedLength + aKeyLength +
+        (aAuthenticate ? EncryptionHeaderHmacLength : 0);
 }
 
 std::uint32_t AES_CTR_EncryptionProvider::ComputeKeyId(const AESBlob& aKey)
@@ -73,14 +92,7 @@ const char* AES_CTR_EncryptionProvider::Name() const
 
 size_t AES_CTR_EncryptionProvider::GetPrefixLength() const
 {
-    //
-    // File Prefix is intended to keep
-    // * encryption magic code and format version
-    // * master key id
-    // * random key-wrap IV and the wrapped per-file key
-    // * per-file IV
-    // * HMAC-SHA256 of the header
-    return EncryptionHeaderLength;
+    return options_.prefixLength;
 }
 
 Status AES_CTR_EncryptionProvider::CreateNewPrefix(const std::string& aFName,
@@ -92,23 +104,34 @@ Status AES_CTR_EncryptionProvider::CreateNewPrefix(const std::string& aFName,
                   aFName,
                   aPrefixLength);
 
-    if (aPrefixLength != GetPrefixLength()) {
-        return IOStatus::Corruption(std::format("[{0:s}] Invalid prefix length [{1:d}] for [{2:s}] "
-                                                "expected value [{3:d}]",
-                                                __FUNCTION__,
-                                                aPrefixLength,
-                                                aFName,
-                                                GetPrefixLength()));
+    try {
+        if (aPrefixLength != GetPrefixLength()) {
+            return IOStatus::Corruption(std::format(
+                "[{0:s}] Invalid prefix length [{1:d}] for [{2:s}] expected value [{3:d}]",
+                __FUNCTION__,
+                aPrefixLength,
+                aFName,
+                GetPrefixLength()));
+        }
+
+        Status sStatus = WriteEncryptionHeader(aPrefix, aPrefixLength);
+        if (!sStatus.ok()) {
+            return Status::CopyAppendMessage(sStatus, " in ", aFName);
+        }
+
+        return Status::OK();
+    } catch (const std::exception& aException) {
+        return Status::IOError(std::format(
+            "[{0:s}] Failed to create encoding prefix in [{1:s}]: [{2:s}]",
+            __FUNCTION__,
+            aFName,
+            aException.what()));
+    } catch (...) {
+        return Status::IOError(std::format(
+            "[{0:s}] Failed to create encoding prefix in [{1:s}]: unknown exception",
+            __FUNCTION__,
+            aFName));
     }
-
-    auto sStatus = WriteEncryptionHeader(aPrefix, aPrefixLength);
-
-    if (!sStatus.ok()) {
-        sStatus = Status::CopyAppendMessage(sStatus, " in ", aFName);
-        return sStatus;
-    }
-
-    return Status::OK();
 }
 
 Status AES_CTR_EncryptionProvider::CreateCipherStream(const std::string& aFName,
@@ -119,29 +142,45 @@ Status AES_CTR_EncryptionProvider::CreateCipherStream(const std::string& aFName,
     spdlog::debug("[{0:s}] Create new Cipher Stream to [{1:s}] file",
                   __FUNCTION__,
                   aFName);
-    //
-    // Note: RocksDB `Encryption Provider` creates a separate `Cipher Stream`
-    //       to every file in the Database; each file has its own key and IV
-    //       stored (wrapped/authenticated) in the file's header
-    FileEncryptionInfo sFileInfo;
-    Status sStatus = ReadEncryptionHeader(aPrefix, sFileInfo);
-    if (!sStatus.ok()) {
-        sStatus = Status::CopyAppendMessage(sStatus, " in ", aFName);
-        return sStatus;
+
+    try {
+        if (aResult == nullptr) {
+            return Status::InvalidArgument(std::format(
+                "[{0:s}] Result cipher stream pointer is null for [{1:s}]",
+                __FUNCTION__,
+                aFName));
+        }
+
+        //
+        // Note: RocksDB `Encryption Provider` creates a separate `Cipher Stream`
+        //       to every file in the Database; each file has its own key and IV
+        //       stored (wrapped/authenticated) in the file's header
+        FileEncryptionInfo sFileInfo;
+        Status sStatus = ReadEncryptionHeader(aPrefix, sFileInfo);
+        if (!sStatus.ok()) {
+            return Status::CopyAppendMessage(sStatus, " in ", aFName);
+        }
+
+        AES_CTR_CipherStreamPtr_t sCipherStream;
+        sStatus = NewAESCTRCipherStream(sFileInfo, sCipherStream);
+        if (!sStatus.ok()) {
+            return Status::CopyAppendMessage(sStatus, " in ", aFName);
+        }
+
+        *aResult = std::move(sCipherStream);
+        return Status::OK();
+    } catch (const std::exception& aException) {
+        return Status::IOError(std::format(
+            "[{0:s}] Failed to create cipher stream for [{1:s}]: [{2:s}]",
+            __FUNCTION__,
+            aFName,
+            aException.what()));
+    } catch (...) {
+        return Status::IOError(std::format(
+            "[{0:s}] Failed to create cipher stream for [{1:s}]: unknown exception",
+            __FUNCTION__,
+            aFName));
     }
-
-    AES_CTR_CipherStreamPtr_t sCipherStream;
-
-    sStatus = NewAESCTRCipherStream(sFileInfo, sCipherStream);
-
-    if (!sStatus.ok()) {
-        sStatus = Status::CopyAppendMessage(sStatus, " in ", aFName);
-        return sStatus;
-    }
-
-    *aResult = std::move(sCipherStream);
-
-    return Status::OK();
 }
 
 Status AES_CTR_EncryptionProvider::AddCipher(const std::string& /* aDescriptor */,
@@ -173,19 +212,18 @@ Status AES_CTR_EncryptionProvider::EncryptFileKey(AESBlob& aFileKey,
                                                    aWrapIV.getLength()));
     }
 
-    const uint64_t sInitialIVHigh = AES_CTR_CipherStream::GetBigEndian64(aWrapIV.getBlob().data());
-    const uint64_t sInitialIVLow = AES_CTR_CipherStream::GetBigEndian64(aWrapIV.getBlob().data() + sizeof(uint64_t));
-    const uint64_t sFileOffset = 0;
+    const aes_ctr_detail::Counter128 sCounter = aes_ctr_detail::DecodeCounter(
+        aWrapIV.getBlob().data());
     unsigned char* sBuffer = aFileKey.getBlobToUpdate().data();
     const size_t sKeyLength = aFileKey.getLength();
 
-    return AES_CTR_CipherStream::Cipher(key_,
-                                        sInitialIVHigh,
-                                        sInitialIVLow,
-                                        sFileOffset,
-                                        sBuffer,
-                                        sKeyLength,
-                                        AES_CTR_CipherStream::EncryptType::Encrypt);
+    return aes_ctr_detail::Cipher(
+        key_,
+        sCounter,
+        0,
+        sBuffer,
+        sKeyLength,
+        aes_ctr_detail::CipherDirection::Encrypt);
 }
 
 Status AES_CTR_EncryptionProvider::DecryptFileKey(AESBlob& aFileKey,
@@ -197,26 +235,26 @@ Status AES_CTR_EncryptionProvider::DecryptFileKey(AESBlob& aFileKey,
                                                    aWrapIV.getLength()));
     }
 
-    const uint64_t sInitialIVHigh = AES_CTR_CipherStream::GetBigEndian64(aWrapIV.getBlob().data());
-    const uint64_t sInitialIVLow = AES_CTR_CipherStream::GetBigEndian64(aWrapIV.getBlob().data() + sizeof(uint64_t));
-    const uint64_t sFileOffset = 0;
+    const aes_ctr_detail::Counter128 sCounter = aes_ctr_detail::DecodeCounter(
+        aWrapIV.getBlob().data());
     unsigned char* sBuffer = aFileKey.getBlobToUpdate().data();
     const size_t sKeyLength = aFileKey.getLength();
 
-    return AES_CTR_CipherStream::Cipher(key_,
-                                        sInitialIVHigh,
-                                        sInitialIVLow,
-                                        sFileOffset,
-                                        sBuffer,
-                                        sKeyLength,
-                                        AES_CTR_CipherStream::EncryptType::Decrypt);
+    return aes_ctr_detail::Cipher(
+        key_,
+        sCounter,
+        0,
+        sBuffer,
+        sKeyLength,
+        aes_ctr_detail::CipherDirection::Decrypt);
 }
 
-Status AES_CTR_EncryptionProvider::ComputeHeaderHmac(const char* aHeader,
-                                                     const std::size_t aHeaderLength,
-                                                     AES_CTR_EncryptionProvider::HMACBody_t& aHmac) const
+Status AES_CTR_EncryptionProvider::ComputeHeaderHmac(
+    const char* aHeader,
+    const std::size_t aHeaderLength,
+    AES_CTR_EncryptionProvider::HMACBody_t& aHmac) const
 {
-    if (aHeader == nullptr || aHeaderLength > EncryptionHeaderHmacOffset) {
+    if (aHeader == nullptr || aHeaderLength > options_.prefixLength) {
         return Status::InvalidArgument(std::format("[{0:s}] Invalid header buffer for HMAC",
                                                    __FUNCTION__));
     }
@@ -249,16 +287,17 @@ Status AES_CTR_EncryptionProvider::ComputeHeaderHmac(const char* aHeader,
 
 Status AES_CTR_EncryptionProvider::VerifyHeaderHmac(const Slice& aPrefix) const
 {
+    const std::size_t sHmacOffset = options_.prefixLength - EncryptionHeaderHmacLength;
     HMACBody_t sExpectedHmac;
     Status sStatus = ComputeHeaderHmac(aPrefix.data(),
-                                       EncryptionHeaderHmacOffset,
+                                       sHmacOffset,
                                        sExpectedHmac);
     if (!sStatus.ok()) {
         return sStatus;
     }
 
     const unsigned char* sStoredHmac = reinterpret_cast<const unsigned char*>(
-        aPrefix.data() + EncryptionHeaderHmacOffset);
+        aPrefix.data() + sHmacOffset);
 
     if (CRYPTO_memcmp(sExpectedHmac.data(),
                       sStoredHmac,
@@ -270,19 +309,20 @@ Status AES_CTR_EncryptionProvider::VerifyHeaderHmac(const Slice& aPrefix) const
     return Status::OK();
 }
 
-Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
-                                                         const std::size_t aPrefixBufLength) const
+Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(
+    char* aPrefixBuf,
+    const std::size_t aPrefixBufLength) const
 {
     spdlog::debug("[{0:s}] Prepare new Encryption Header, [{1:d}] length",
                   __FUNCTION__,
                   aPrefixBufLength);
 
-    if (aPrefixBuf == nullptr || aPrefixBufLength < EncryptionHeaderLength) {
-        return Status::InvalidArgument(std::format("[{0:s}] Invalid prefix buffer length [{1:d}], "
-                                                   "expected at least [{2:d}]",
-                                                   __FUNCTION__,
-                                                   aPrefixBufLength,
-                                                   EncryptionHeaderLength));
+    if (aPrefixBuf == nullptr || aPrefixBufLength < options_.prefixLength) {
+        return Status::InvalidArgument(std::format(
+            "[{0:s}] Invalid prefix buffer length [{1:d}], expected at least [{2:d}]",
+            __FUNCTION__,
+            aPrefixBufLength,
+            options_.prefixLength));
     }
 
     char* sPtr = aPrefixBuf;
@@ -295,10 +335,11 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
     *sPtr = static_cast<char>(EncryptionHeaderVersion);
     sPtr += 1;
 
-    *sPtr = static_cast<char>(EncryptionHeaderFlagAuthenticated);
+    *sPtr = static_cast<char>(
+        options_.authenticate ? EncryptionHeaderFlagAuthenticated : 0);
     sPtr += 1;
 
-    WriteBigEndian32(keyId_, sPtr);
+    aes_ctr_detail::WriteBigEndian32(keyId_, sPtr);
     sPtr += EncryptionHeaderKeyIdLength;
 
     //
@@ -346,29 +387,40 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
     }
 
     //
-    // * Write the file IV (authenticated by the header HMAC)
+    // * Write the file IV (authenticated by the header HMAC when enabled)
     *sPtr = static_cast<char>(sFileIV.getLength());
     sPtr += sizeof(unsigned char);
     std::memcpy(sPtr, sFileIV.getBlob().data(), sFileIV.getLength());
     sPtr += sFileIV.getLength();
 
-    //
-    // * Zero the padding up to the HMAC
-    std::memset(sPtr, 0, EncryptionHeaderHmacOffset - static_cast<std::size_t>(sPtr - aPrefixBuf));
+    const std::size_t sHeaderLength = options_.authenticate
+        ? options_.prefixLength - EncryptionHeaderHmacLength
+        : options_.prefixLength;
 
     //
-    // * Authenticate the header with HMAC-SHA256
-    HMACBody_t sHmac;
-    sStatus = ComputeHeaderHmac(aPrefixBuf,
-                                EncryptionHeaderHmacOffset,
-                                sHmac);
-    if (!sStatus.ok()) {
-        return sStatus;
+    // * Zero the padding up to the HMAC/prefix end
+    const std::size_t sWritten = static_cast<std::size_t>(sPtr - aPrefixBuf);
+    if (sWritten > sHeaderLength) {
+        return Status::Corruption(std::format(
+            "[{0:s}] Encryption header fields exceed the configured prefix length [{1:d}]",
+            __FUNCTION__,
+            options_.prefixLength));
     }
+    std::memset(sPtr, 0, sHeaderLength - sWritten);
 
-    std::memcpy(aPrefixBuf + EncryptionHeaderHmacOffset,
-                sHmac.data(),
-                sHmac.size());
+    if (options_.authenticate) {
+        //
+        // * Authenticate the header with HMAC-SHA256
+        HMACBody_t sHmac;
+        sStatus = ComputeHeaderHmac(aPrefixBuf, sHeaderLength, sHmac);
+        if (!sStatus.ok()) {
+            return sStatus;
+        }
+
+        std::memcpy(aPrefixBuf + sHeaderLength,
+                    sHmac.data(),
+                    sHmac.size());
+    }
 
     return Status::OK();
 }
@@ -435,12 +487,12 @@ Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(
                   __FUNCTION__,
                   aPrefix.size());
 
-    if (aPrefix.size() < EncryptionHeaderLength) {
-        return Status::Corruption(std::format("[{0:s}] Encryption header is truncated, "
-                                              "expected at least [{1:d}] bytes but got [{2:d}]",
-                                              __FUNCTION__,
-                                              EncryptionHeaderLength,
-                                              aPrefix.size()));
+    if (aPrefix.size() != options_.prefixLength) {
+        return Status::Corruption(std::format(
+            "[{0:s}] Encryption header has unexpected size, expected [{1:d}] bytes but got [{2:d}]",
+            __FUNCTION__,
+            options_.prefixLength,
+            aPrefix.size()));
     }
 
     //
@@ -464,27 +516,37 @@ Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(
     }
 
     //
-    // Note: the header is authenticated before any field is trusted/parsed,
-    //       so a modified length or IV is rejected by the HMAC check
-    Status sStatus = VerifyHeaderHmac(aPrefix);
-    if (!sStatus.ok()) {
-        return sStatus;
-    }
-
-    //
-    // * Check the flags
+    // * Check the authentication flags before trusting any other field. An
+    //   authenticated provider rejects unauthenticated headers (downgrade
+    //   protection), while an unauthenticated provider only accepts headers
+    //   without the flag and without an HMAC.
     const unsigned char sFlags = static_cast<unsigned char>(
         aPrefix[EncryptionHeaderFlagsOffset]);
-    if ((sFlags & EncryptionHeaderFlagAuthenticated) == 0 ||
-        (sFlags & ~EncryptionHeaderFlagAuthenticated) != 0) {
-        return Status::Corruption(std::format("[{0:s}] Unsupported encryption header flags [{1:d}]",
-                                              __FUNCTION__,
-                                              static_cast<unsigned int>(sFlags)));
+    const unsigned char sExpectedFlags = options_.authenticate
+        ? EncryptionHeaderFlagAuthenticated
+        : 0;
+
+    if (sFlags != sExpectedFlags) {
+        return Status::Corruption(std::format(
+            "[{0:s}] Unsupported encryption header flags [{1:d}], expected [{2:d}]",
+            __FUNCTION__,
+            static_cast<unsigned int>(sFlags),
+            static_cast<unsigned int>(sExpectedFlags)));
+    }
+
+    if (options_.authenticate) {
+        //
+        // Note: the header is authenticated before any field is trusted/parsed,
+        //       so a modified length or IV is rejected by the HMAC check
+        Status sStatus = VerifyHeaderHmac(aPrefix);
+        if (!sStatus.ok()) {
+            return sStatus;
+        }
     }
 
     //
     // * Check the master key id
-    const std::uint32_t sKeyId = ReadBigEndian32(
+    const std::uint32_t sKeyId = aes_ctr_detail::ReadBigEndian32(
         aPrefix.data() + EncryptionHeaderKeyIdOffset);
     if (sKeyId != keyId_) {
         return Status::Corruption(std::format("[{0:s}] Encryption header key id [{1:d}] "
@@ -494,13 +556,16 @@ Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(
                                               keyId_));
     }
 
+    const std::size_t sHeaderLength = options_.authenticate
+        ? options_.prefixLength - EncryptionHeaderHmacLength
+        : options_.prefixLength;
     const char* sPtr = aPrefix.data() + EncryptionHeaderWrapIVLengthOffset;
-    std::size_t sRemaining = EncryptionHeaderHmacOffset - EncryptionHeaderWrapIVLengthOffset;
+    std::size_t sRemaining = sHeaderLength - EncryptionHeaderWrapIVLengthOffset;
 
     //
     // * Read the key-wrap IV
     AESBlob sWrapIV;
-    sStatus = ReadBlob(sPtr, sRemaining, AESBlob::BlobUsage::IV, sWrapIV);
+    Status sStatus = ReadBlob(sPtr, sRemaining, AESBlob::BlobUsage::IV, sWrapIV);
     if (!sStatus.ok()) {
         return sStatus;
     }
@@ -546,8 +611,9 @@ Status AES_CTR_EncryptionProvider::ReadEncryptionHeader(
     return Status::OK();
 }
 
-Status AES_CTR_EncryptionProvider::NewAESCTRCipherStream(const AES_CTR_EncryptionProvider::FileEncryptionInfo& aFileInfo,
-                                                         AES_CTR_CipherStreamPtr_t& aResultStream) const
+Status AES_CTR_EncryptionProvider::NewAESCTRCipherStream(
+    const AES_CTR_EncryptionProvider::FileEncryptionInfo& aFileInfo,
+    AES_CTR_CipherStreamPtr_t& aResultStream) const
 {
     //
     // Note: `CreateCipherStream()` must never let an exception escape into
@@ -561,8 +627,8 @@ Status AES_CTR_EncryptionProvider::NewAESCTRCipherStream(const AES_CTR_Encryptio
     }
 
     try {
-        auto sCipherStream = std::make_unique<AES_CTR_CipherStreamPtr_t::element_type>(aFileInfo.key_,
-                                                                                       aFileInfo.iv_);
+        auto sCipherStream = std::make_unique<AES_CTR_CipherStreamPtr_t::element_type>(
+            aFileInfo.key_, aFileInfo.iv_);
         aResultStream = std::move(sCipherStream);
     } catch (const std::exception& aException) {
         return Status::IOError(std::format("[{0:s}] Failed to create cipher stream: [{1:s}]",
@@ -573,4 +639,4 @@ Status AES_CTR_EncryptionProvider::NewAESCTRCipherStream(const AES_CTR_Encryptio
     return Status::OK();
 }
 
-}  // namespace ROCKSDB_NAMESPACE
+} // namespace ROCKSDB_NAMESPACE

@@ -885,7 +885,7 @@ void doCyclicReopenPersistentQueueTest(const ROCKSDB_NAMESPACE::AESBlob& aKey,
 //
 
 /// @brief Total encryption header (file prefix) size in bytes.
-constexpr std::size_t HeaderSize = 1024;
+constexpr std::size_t HeaderSize = 4096;
 
 /// @brief Length of the header magic string (`"Encrypted"`).
 constexpr std::size_t HeaderMagicLength = 9;
@@ -936,10 +936,13 @@ constexpr char HeaderTestFileName[] = "header_test_file";
  */
 std::vector<char> MakeValidEncryptionHeader(const std::string& aKey = Key128)
 {
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(aKey)};
+    auto sProviderResult = ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider::Create(
+        ROCKSDB_NAMESPACE::AESBlob(aKey));
+    BOOST_REQUIRE(sProviderResult.has_value());
+    const auto& sProvider = *sProviderResult;
     std::vector<char> sHeader(HeaderSize, 0);
 
-    auto sStatus = sProvider.CreateNewPrefix(HeaderTestFileName,
+    auto sStatus = sProvider->CreateNewPrefix(HeaderTestFileName,
                                              sHeader.data(),
                                              sHeader.size());
     BOOST_REQUIRE(sStatus.ok());
@@ -961,11 +964,14 @@ ROCKSDB_NAMESPACE::Status TryCreateCipherStream(const std::vector<char>& aHeader
                                                 const std::size_t aSize,
                                                 const std::string& aKey = Key128)
 {
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(aKey)};
+    auto sProviderResult = ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider::Create(
+        ROCKSDB_NAMESPACE::AESBlob(aKey));
+    BOOST_REQUIRE(sProviderResult.has_value());
+    const auto& sProvider = *sProviderResult;
     ROCKSDB_NAMESPACE::Slice sPrefix(aHeader.data(), aSize);
     ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
 
-    return sProvider.CreateCipherStream(HeaderTestFileName,
+    return sProvider->CreateCipherStream(HeaderTestFileName,
                                         ROCKSDB_NAMESPACE::EnvOptions(),
                                         sPrefix,
                                         &sStream);
@@ -1434,7 +1440,10 @@ BOOST_AUTO_TEST_CASE(test_case_001)
     // A valid header is parsed successfully and the resulting cipher
     // stream encrypts/decrypts data properly
     //
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    auto sProviderResult = ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider::Create(
+        ROCKSDB_NAMESPACE::AESBlob(Key128));
+    BOOST_REQUIRE(sProviderResult.has_value());
+    const auto& sProvider = *sProviderResult;
     const std::vector<char> sHeader = MakeValidEncryptionHeader();
 
     BOOST_REQUIRE_EQUAL(sHeader.size(), HeaderSize);
@@ -1448,7 +1457,7 @@ BOOST_AUTO_TEST_CASE(test_case_001)
     ROCKSDB_NAMESPACE::Slice sPrefix(sHeader.data(), sHeader.size());
     ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
 
-    auto sStatus = sProvider.CreateCipherStream(HeaderTestFileName,
+    auto sStatus = sProvider->CreateCipherStream(HeaderTestFileName,
                                                 ROCKSDB_NAMESPACE::EnvOptions(),
                                                 sPrefix,
                                                 &sStream);
@@ -1479,7 +1488,7 @@ BOOST_AUTO_TEST_CASE(test_case_002)
     // no out-of-bound reads)
     //
     const std::vector<char> sHeader = MakeValidEncryptionHeader();
-    const std::size_t sTruncatedSizes[] = { 0, 1, 8, 9, 10, 11, 26, 40, 58, 1023 };
+    const std::size_t sTruncatedSizes[] = { 0, 1, 8, 9, 10, 11, 26, 40, 58, 1023, HeaderSize - 1 };
 
     for (const std::size_t sSize: sTruncatedSizes) {
         const auto sStatus = TryCreateCipherStream(sHeader, sSize);
@@ -1740,11 +1749,14 @@ BOOST_AUTO_TEST_CASE(test_case_013)
     //
     const std::vector<char> sHeader = MakeValidEncryptionHeader(Key128);
 
-    ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider sProvider{ROCKSDB_NAMESPACE::AESBlob(Key128)};
+    auto sProviderResult = ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider::Create(
+        ROCKSDB_NAMESPACE::AESBlob(Key128));
+    BOOST_REQUIRE(sProviderResult.has_value());
+    const auto& sProvider = *sProviderResult;
     ROCKSDB_NAMESPACE::Slice sPrefix(sHeader.data(), sHeader.size());
     ROCKSDB_NAMESPACE::BlockAccessCipherStreamPtr_t sStream;
 
-    const auto sStatus = sProvider.CreateCipherStream("another_test_file",
+    const auto sStatus = sProvider->CreateCipherStream("another_test_file",
                                                       ROCKSDB_NAMESPACE::EnvOptions(),
                                                       sPrefix,
                                                       &sStream);
@@ -1800,7 +1812,7 @@ using AtomicityQueue_t = PersistentQueue<TestData,
                                          Serializer,
                                          Deserializer,
                                          PersistentQueueLimits::RocksDBMaxRawDataSize,
-                                         PersistentQueueLimits::RecomendedAlignment>;
+                                         PersistentQueueLimits::RecommendedAlignment>;
 
 constexpr std::size_t TestArraySize = sizeof(TestArray) / sizeof(TestArray[0]);
 
@@ -1832,7 +1844,7 @@ using FailingQueue_t = PersistentQueue<TestData,
                                        Serializer,
                                        FailingDeserializer,
                                        PersistentQueueLimits::RocksDBMaxRawDataSize,
-                                       PersistentQueueLimits::RecomendedAlignment>;
+                                       PersistentQueueLimits::RecommendedAlignment>;
 } // namespace
 
 BOOST_AUTO_TEST_CASE(test_case_001)
@@ -2094,10 +2106,10 @@ using CreateQueue_t = PersistentQueue<TestData,
                                       Serializer,
                                       Deserializer,
                                       PersistentQueueLimits::RocksDBMaxRawDataSize,
-                                      PersistentQueueLimits::RecomendedAlignment>;
+                                      PersistentQueueLimits::RecommendedAlignment>;
 
 /// @brief Total length of the encryption header (file prefix).
-constexpr std::size_t QueueHeaderSize = 1024;
+constexpr std::size_t QueueHeaderSize = 4096;
 
 /// @brief Length of the encryption header magic (`"Encrypted"`).
 constexpr std::size_t QueueHeaderMagicLength = 9;
@@ -2422,7 +2434,7 @@ using CompressionQueue_t = PersistentQueue<TestData,
                                            Serializer,
                                            Deserializer,
                                            PersistentQueueLimits::RocksDBMaxRawDataSize,
-                                           PersistentQueueLimits::RecomendedAlignment>;
+                                           PersistentQueueLimits::RecommendedAlignment>;
 
 /**
  * @brief Builds a large, highly compressible test element.

@@ -2,6 +2,7 @@ add_library(rocksdb-ep STATIC
     AESBlockCipher.cpp
     AES_CTR_CipherStream.cpp
     AES_CTR_EncryptionProvider.cpp
+    AES_CTR_Internal.cpp
 )
 
 target_include_directories(rocksdb-ep PUBLIC

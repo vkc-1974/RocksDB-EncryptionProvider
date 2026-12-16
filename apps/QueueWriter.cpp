@@ -1,22 +1,31 @@
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <spdlog/spdlog.h>
 #include <boost/program_options.hpp>
-#include "PersistenceQueueMessage.h"
+#include "QueueConfig.h"
 
 namespace po = boost::program_options;
 
-int main(int argc, char* argv[])
+namespace
+{
+/**
+ * @brief Runs the queue writer application.
+ *
+ * @param[in] argc Command-line argument count.
+ * @param[in] argv Command-line argument vector.
+ *
+ * @return Process exit code (see `QueueApp::ExitCode`).
+ */
+int Run(int argc, char* argv[])
 {
     po::options_description sDescription("PersistenceQueueWriter");
+    QueueApp::AddCommonOptions(sDescription);
     sDescription.add_options()
-        ("root", po::value<std::string>()->default_value("."), "Root directory of the persistence queue");
-    sDescription.add_options()
-        ("queue-name", po::value<std::string>()->default_value("fifo_queue"), "Name of the persistence queue");
-    sDescription.add_options()
-        ("messages", po::value<int>()->default_value(10), "Number of messages to enqueue");
-    sDescription.add_options()
-        ("key", po::value<std::string>()->default_value("0123456789ABCDEF"), "AES key of the persistence queue (16/24/32 chars)");
+        ("messages",
+         po::value<int>()->default_value(10),
+         "Number of messages to enqueue");
+
     po::variables_map sVariablesMap;
     po::store(po::parse_command_line(argc, argv, sDescription), sVariablesMap);
     po::notify(sVariablesMap);
@@ -24,55 +33,76 @@ int main(int argc, char* argv[])
     const std::string sRoot = sVariablesMap["root"].as<std::string>();
     const std::string sQueueName = sVariablesMap["queue-name"].as<std::string>();
     const int sMessages = sVariablesMap["messages"].as<int>();
-    const std::string sKeyStr = sVariablesMap["key"].as<std::string>();
+    const std::string sKeyFile = sVariablesMap["key-file"].as<std::string>();
+    const bool sPlaintext = sVariablesMap["plaintext"].as<bool>();
 
-    //
-    // Note: the binary payload format version is hardcoded for now; the version
-    //       is used as a sub-directory name for the persistence queue file
-    //
-    constexpr std::size_t BlobVersion = 1;
-    constexpr std::size_t MaxRawDataSize = 3 * 1024 * 1024;
-    constexpr std::size_t Alignment = ROCKSDB_NAMESPACE::AESBlockCipher::BlockSizeValue();
+    if (sMessages < 0) {
+        spdlog::critical("[{0:s}] Invalid message count [{1:d}]", __FUNCTION__, sMessages);
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
 
-    const std::filesystem::path sQueuePath = std::filesystem::path(sRoot) / std::to_string(BlobVersion) / (sQueueName + ".db");
+    auto sKeyResult = QueueApp::ResolveQueueKey(sPlaintext, sKeyFile);
+    if (!sKeyResult) {
+        spdlog::critical("[{0:s}] Failed to configure queue key: [{1:s}]",
+                         __FUNCTION__,
+                         sKeyResult.error());
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
 
-    ROCKSDB_NAMESPACE::AESBlob sKey(sKeyStr);
+    const std::filesystem::path sQueuePath =
+        QueueApp::BuildQueuePath(sRoot, sQueueName);
+    auto sDirectoryResult = QueueApp::EnsureParentDirectory(sQueuePath);
+    if (!sDirectoryResult) {
+        spdlog::critical("[{0:s}] {1:s}", __FUNCTION__, sDirectoryResult.error());
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
 
-    using Queue_t = PersistentQueue<PersistenceQueueMessage,
-                                    PersistenceQueueMessageSerializer,
-                                    PersistenceQueueMessageDeserializer,
-                                    MaxRawDataSize,
-                                    Alignment>;
+    const PersistentQueueOptions sQueueOptions = QueueApp::MakeQueueOptions();
+    auto sQueueResult = QueueApp::Queue_t::create(sQueuePath,
+                                                  *sKeyResult,
+                                                  sQueueOptions);
+    if (!sQueueResult) {
+        spdlog::critical("[{0:s}] Failed to open the persistence queue [{1:s}]: [{2:s}]",
+                         __FUNCTION__,
+                         sQueuePath.string(),
+                         sQueueResult.error());
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
 
-    {
-        auto sQueueResult = Queue_t::create(sQueuePath, sKey);
-        if (!sQueueResult) {
-            spdlog::critical("[{0:s}] Failed to open the persistence queue [{1:s}]: [{2:s}]",
-                             __FUNCTION__,
-                             sQueuePath.string(),
-                             sQueueResult.error());
-            return 1;
-        }
+    QueueApp::Queue_t& sQueue = *sQueueResult;
+    for (int sIdx = 0; sIdx < sMessages; sIdx++) {
+        PersistenceQueueMessage sMessage;
+        sMessage.field1_ = "message-";
+        sMessage.field2_ = "A-B-C-D-E-F";
+        sMessage.field3_ = 11223344 + sIdx;
+        sMessage.field4_ = 0.111222 + sIdx;
+        sMessage.field5_ = static_cast<std::int16_t>(sIdx);
 
-        Queue_t& sQueue = *sQueueResult;
-        for (int sIdx = 0; sIdx < sMessages; sIdx++) {
-            PersistenceQueueMessage sMessage;
-            sMessage.field1_ = "message-";
-            sMessage.field2_ = "A-B-C-D-E-F";
-            sMessage.field3_ = 11223344 + sIdx;
-            sMessage.field4_ = 0.111222 + sIdx;
-            sMessage.field5_ = static_cast<std::int16_t>(sIdx);
-
-            if (sQueue.enqueue(sMessage) == false) {
-                spdlog::critical("[{0:s}] Enqueue failed", __FUNCTION__);
-                return 1;
-            }
+        if (sQueue.enqueue(sMessage) == false) {
+            spdlog::critical("[{0:s}] Enqueue failed", __FUNCTION__);
+            return static_cast<int>(QueueApp::ExitCode::OperationFailed);
         }
     }
+
+    sQueue.close();
 
     spdlog::info("[{0:s}] Enqueued [{1:d}] messages to the persistence queue [{2:s}]",
                  __FUNCTION__,
                  sMessages,
                  sQueuePath.string());
-    return 0;
+    return static_cast<int>(QueueApp::ExitCode::Success);
+}
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    try {
+        return Run(argc, argv);
+    } catch (const std::exception& aException) {
+        spdlog::critical("[main] Unhandled exception: [{0:s}]", aException.what());
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    } catch (...) {
+        spdlog::critical("[main] Unhandled unknown exception");
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
 }

@@ -8,10 +8,13 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 
 ## Overview
 
-- `AESBlockCipher` - block cipher (AES) with OpenSSL EVP API.
+- `AESBlockCipher` - block cipher (AES) built on the OpenSSL EVP API.
 - `AES_CTR_CipherStream` - AES-CTR cipher stream with random access at block level.
-- `AES_CTR_EncryptionProvider` - RocksDB encryption provider (CTR) with file encryption header.
-- `PersistentQueue` - persistent FIFO queue on top of RocksDB (backed by AES-CTR encryption provider).
+- `AES_CTR_EncryptionProvider` - RocksDB encryption provider (AES-CTR) with per-file encryption
+  headers, configurable via `AES_EncryptionProviderOptions` and created through a non-throwing
+  `AES_CTR_EncryptionProvider::Create()` factory.
+- `PersistentQueue` - persistent FIFO queue on top of RocksDB (backed by the AES-CTR encryption
+  provider when a master key is supplied).
 
 ## Requirements
 
@@ -36,6 +39,7 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 
 - Configure: `cmake --preset linux` (GNU Make generator)
 - Build: `cmake --build --preset linux --parallel "$(nproc)"`
+- The project builds with `-Wall -Wextra` and no warnings in its own targets.
 - Binaries:
   - Unit tests: `build/bin/UnitTest_001`
   - Queue writer: `build/bin/QueueWriter`
@@ -52,6 +56,11 @@ The `linux-asan` preset builds with AddressSanitizer and UndefinedBehaviorSaniti
 - `cmake --preset linux-asan`
 - `cmake --build --preset linux-asan --parallel "$(nproc)"`
 - `ctest --preset linux-asan`
+
+On Linux, LeakSanitizer also checks OpenSSL thread-local allocations on RocksDB's
+long-lived `Env::Default()` worker threads. These two external frames are suppressed in
+`tests/lsan.supp` (applied automatically by the ASan test configuration); all other leaks are
+still reported.
 
 If the default GCC installation lacks the sanitizer runtime (`cannot find
 .../libasan.so.8.0.0`), select clang for this build directory:
@@ -86,73 +95,165 @@ treated as errors.
 
 ## Encryption header
 
-- Format version 2 (1024-byte file prefix) contains: magic, version, flags,
-  master key id (SHA-256 of the master key), a random per-file key-wrap IV, the
-  wrapped per-file key, the per-file IV and an HMAC-SHA256 over the whole header.
-- The per-file key is wrapped with a random IV (no CTR keystream reuse), and any
-  header modification is detected as `Status::Corruption`.
-- The header is not bound to the file name: RocksDB creates files under a
-  temporary name and renames them, so the name is not stable associated data.
-- Version 1 headers (unversioned, unauthenticated) are no longer accepted;
-  databases created by older versions must be recreated or migrated.
-- Every file must be created from scratch: the provider generates a random
-  per-file key and IV only in `CreateNewPrefix()`, so files must never be
-  recycled in place. `PersistentQueue::create()` explicitly sets
-  `recycle_log_file_num = 0`; callers using the provider with RocksDB directly
-  must keep that option at `0` as well.
-- Ciphertext data is still plain AES-CTR: data tampering is not detected, only
-  header tampering is.
+The default file prefix (header) length is **4096 bytes**. It is configurable through
+`AES_EncryptionProviderOptions::prefixLength`; the minimum is `50 + keyLength` bytes
+(plus `32` bytes when header authentication is enabled). Custom prefix lengths are allowed, but
+RocksDB direct I/O (`use_direct_reads` / `use_direct_io_for_flush_and_compaction`) requires file
+offsets passed to the underlying file to be aligned to the logical block size (4096 bytes on
+typical systems), and the encrypted file environment adds the prefix to every file offset. The
+4096-byte default therefore keeps offsets aligned for direct I/O; a non-default prefix should be
+used only when direct I/O is disabled or configured with matching alignment.
+
+Header format version 2:
+
+- magic (`"Encrypted"`), format version (`2`) and flags (bit 0: header is authenticated);
+- master key id (4 bytes, big-endian): first four bytes of `SHA-256(master key)` unless an
+  explicit `AES_EncryptionProviderOptions::keyId` is configured;
+- random per-file key-wrap IV (16 bytes), wrapped per-file key (16/24/32 bytes, matching the
+  master key length) and plain per-file IV (16 bytes);
+- zero padding up to the HMAC or prefix end;
+- when authentication is enabled (default `true`), an HMAC-SHA256 tag at
+  `prefixLength - 32` covering header bytes `[0, prefixLength - 32)`.
+
+When `AES_EncryptionProviderOptions::authenticate` is `true`, every new header carries the
+authenticated flag and is verified before any field is parsed; unauthenticated headers are
+rejected (downgrade protection). When it is `false`, headers have no authenticated flag and no
+HMAC tag, and authenticated headers are rejected. Prefix length, authentication mode, cipher and
+key id (derived or explicit) must match when reopening an encrypted database.
+
+The per-file key is wrapped with the master key using AES-CTR and a random per-file key-wrap IV,
+so a keystream is never reused for different keys. Every file has its own random key and IV.
+The header is not bound to the file name: RocksDB creates files under a temporary name and
+renames them, so the name is not stable associated data. Version 1 headers (unversioned,
+unauthenticated) are no longer accepted; databases created by older versions must be recreated
+or migrated.
+
+Every file must be created from scratch: the provider generates a random per-file key and IV only
+in `CreateNewPrefix()`, so files must never be recycled in place. `PersistentQueue::create()`
+explicitly sets `recycle_log_file_num = 0`; callers using the provider with RocksDB directly must
+keep that option at `0` as well.
+
+The provider supports only `AES_EncryptionCipher::AES_CTR`; any other `cipher` value is rejected
+by `AES_CTR_EncryptionProvider::Create()` and `PersistentQueue::create()`.
+
+Ciphertext data is still plain AES-CTR: data tampering is not detected, only header tampering is.
+Exceptions never propagate out of the overridden RocksDB encryption-provider methods; all errors
+are returned as `rocksdb::Status`.
+
+## Encryption architecture and key handling
+
+- A master key (16/24/32 bytes) wraps per-file keys; each file gets a fresh random key, key-wrap
+  IV and file IV in its header.
+- `AES_CTR_EncryptionProvider::Create()` validates the key, cipher and prefix length without
+  throwing and returns `std::expected<std::shared_ptr<AES_CTR_EncryptionProvider>, std::string>`.
+- `PersistentQueue::create()` owns the encrypted RocksDB environment and releases the database
+  handle before the environment (and its provider) on `close()` or destruction.
+- The CLI apps derive a 32-byte AES-256 key from a passphrase with PBKDF2-HMAC-SHA256
+  (100000 iterations, fixed application salt `RocksDB-EncryptionProvider/PersistentQueue/v1`).
+  There is no default key.
 
 ## Queue persistence format
 
-- FIFO counters (`meta:HEAD`, `meta:TAIL`) are stored as 8-byte big-endian
-  values.
-- `enqueue()` writes the value and both counters in a single synchronous
-  `rocksdb::WriteBatch`; `pop()` deletes the value and updates `HEAD` in a single
-  batch, so the queue state is crash-consistent.
-- Databases created before this change (native-endian counters) are not
-  compatible.
-- `PersistentQueue::create()` accepts `PersistentQueueOptions`. Compression is
-  selected independently of encryption via `PersistentQueueCompression`
-  (`None`, `Zlib`, `Lz4`, `Zstd`; default `Zlib`). RocksDB compresses SST
-  blocks before they reach the encryption environment, so compression works on
-  encrypted and plain queues alike; WAL and MANIFEST files are not compressed.
-  If the linked RocksDB library lacks the selected algorithm, `create()` fails
-  with the RocksDB error status rather than silently falling back.
+- FIFO counters (`meta:HEAD`, `meta:TAIL`) are stored as 8-byte big-endian values.
+- `meta:PAYLOAD_VERSION` stores the serialized payload format version as a 4-byte big-endian
+  value. It is mandatory: a fresh database is initialized with the version and both counters in
+  one synchronous batch, and databases with a missing, zero, malformed or mismatched
+  `meta:PAYLOAD_VERSION` are rejected as corrupted/incomplete metadata (there is no legacy
+  unversioned mode).
+- `enqueue()` writes the value and both counters in a single synchronous `rocksdb::WriteBatch`;
+  `pop()` deletes the value and updates `HEAD` in a single batch, so the queue state is
+  crash-consistent.
+- Databases created before this change (native-endian counters or missing payload version) are
+  not compatible and must be recreated or migrated.
+- `PersistentQueue::create()` accepts `PersistentQueueOptions`, including compression and
+  `ROCKSDB_NAMESPACE::AES_EncryptionProviderOptions encryption`. Compression is independent of
+  encryption (`None`, `Zlib`, `Lz4`, `Zstd`; default `Zlib`). RocksDB compresses SST blocks
+  before they reach the encryption environment, so compression works on encrypted and plain
+  queues alike; WAL and MANIFEST files are not compressed. If the linked RocksDB library lacks
+  the selected algorithm, `create()` fails with the RocksDB error status rather than silently
+  falling back.
+
+## Thread safety
+
+`PersistentQueue` is intentionally **single-threaded**: it keeps `HEAD`/`TAIL` in memory and
+performs read-modify-write sequences without internal synchronization. All queue methods must be
+called from one thread; use an external mutex wrapper if multi-threaded access is required.
+`AES_CTR_EncryptionProvider` methods are safe to call as required by RocksDB, and
+`AES_CTR_CipherStream` creates a fresh OpenSSL context per call, so a stream instance is
+thread-safe for encryption/decryption. `AESBlockCipher` keeps mutable OpenSSL contexts and is
+**not** thread-safe.
 
 ## Reader / Writer
 
 - `QueueWriter` enqueues messages into the persistent queue.
-- `QueueReader` reads messages from the persistent queue.
+- `QueueReader` reads and removes messages from the persistent queue.
 
-### Persistence queue file name
+### Persistence queue path
 
 - `<root>/<blob_version>/<queue_name>.db`
 
-- `<root>` - root directory (CLI option `--root`).
-- `<queue_name>` - queue name (CLI option `--queue-name`).
-- `<blob_version>` - binary payload format version (hardcoded for now, will be made configurable).
+- `<root>` - root directory (`--root`, default `.`).
+- `<queue_name>` - queue name (`--queue-name`, default `fifo_queue`).
+- `<blob_version>` - payload format version (`PersistenceQueueMessage::PayloadVersion`).
+
+Both applications create the parent directories automatically.
+
+### Key sources
+
+Exactly one key source must be selected:
+
+- `--key-file <path>` - read passphrase from a regular, non-empty file (trailing CR/LF stripped);
+- `ROCKSDB_EP_QUEUE_KEY` - read passphrase once from the environment variable, then unset it
+  (`secure_getenv()` is used on glibc/Linux);
+- `--plaintext` - open the queue without encryption.
+
+There is no default key and no passphrase command-line option. The maximum accepted passphrase or
+key-file size is 4096 bytes.
+
+### Exit codes
+
+`0` success, `1` invalid arguments/configuration/open error/unhandled exception, `2` corrupted or
+unreadable queue data (reader fetch failure), `3` failed queue write operation
+(`enqueue()`/`pop()`).
 
 ## Payload
 
-- Binary payload format is built via Boost.Serialization (`binary_oarchive`).
-- Payload version is used as a sub-directory name of the persistence queue file.
+- Binary payload format is built via Boost.Serialization (`binary_oarchive`) with
+  `BOOST_CLASS_VERSION(PersistenceQueueMessage, PersistenceQueueMessage::PayloadVersion)`.
+- Payload version is persisted both in `meta:PAYLOAD_VERSION` and in the Boost archive; archives
+  with a missing (`0`), newer or unsupported older version are rejected.
+- `PersistenceQueueMessageSerializer` catches Boost/stream exceptions and rejects a zero alignment
+  or serialized output exceeding the configured size limit. `PersistenceQueueMessageDeserializer`
+  rejects null/empty/unaligned buffers, catches Boost exceptions and validates the payload
+  version.
+- `utils::alignStream()` pads the stream without copying its contents through `str()` and
+  rejects a zero alignment.
+- The CLI apps use a 3 MiB per-element limit (`QueueApp::MaxRawDataSize`); the library default
+  maximum is 3 GiB.
 
 ## Status
 
-- AES-CTR Encryption Provider is validated with unit tests, including NIST
-  SP 800-38A known-answer vectors for AES-128/192/256-CTR.
-- Reader / Writer applications are under development / validated end to end.
-- `PersistentQueue::create()` returns `std::expected<PersistentQueue, std::string>`,
-  so opening/creating a queue never throws on key, database or counter errors;
+- AES-CTR Encryption Provider is validated with unit tests, including NIST SP 800-38A
+  known-answer vectors for AES-128/192/256-CTR, random-access property tests, counter carry/wrap
+  boundary tests in `AES_CTR_Internal`, and header validation for both authenticated and
+  unauthenticated/custom-prefix configurations.
+- `PersistentQueue::create()` returns `std::expected<PersistentQueue, std::string>`, so
+  opening/creating a queue never throws on key, database, metadata or encryption errors;
   applications report the error message and exit cleanly.
-- `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a
-  failed read/deserialization (`Error`); `QueueReader` exits with code `2` on
-  such an error instead of looping.
-- The queue is crash-consistent (atomic batches, big-endian counters) and
-  covered by reopen/atomicity tests.
-- Compression (`Zlib`, `Lz4`, `Zstd`) is covered by plain/encrypted round-trip
-  and SST-size tests; the header/file-lifecycle invariant is covered by an
-  encrypted reopen+append test that checks fresh per-file IVs.
-- Not yet implemented: data authentication (AEAD), multi-threaded queue access,
-  queue database directory auto-creation in the CLI apps, and key rotation.
+- Payload version validation, malformed counter/version metadata, serializer/deserializer
+  exception handling, size limits and stream alignment are covered by unit tests.
+- `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a failed
+  read/deserialization (`Error`); `QueueReader` exits with code `2` on such an error instead of
+  looping.
+- The queue is crash-consistent (atomic batches, big-endian counters) and covered by
+  reopen/atomicity tests.
+- Compression (`Zlib`, `Lz4`, `Zstd`) is covered by plain/encrypted round-trip and SST-size tests;
+  the header/file-lifecycle invariant is covered by an encrypted reopen+append test that checks
+  fresh per-file IVs.
+- Not yet implemented: data authentication (AEAD), multi-threaded queue access, key rotation,
+  and CI configuration.
+
+## Static analysis and license
+
+- `.clang-format` and a conservative `.clang-tidy` configuration are provided.
+- The project is licensed under the Apache License, Version 2.0; see `LICENSE`.
