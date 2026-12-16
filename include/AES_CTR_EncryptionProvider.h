@@ -67,6 +67,16 @@ namespace ROCKSDB_NAMESPACE
  * @note Format version 1 (unversioned, unauthenticated header) is no longer
  *       accepted: databases created by older versions must be recreated or
  *       migrated.
+ *
+ * @par File lifecycle
+ * Every RocksDB file must be freshly created and never recycled in place: a
+ * new random file key and IV are generated only in `CreateNewPrefix()`. If
+ * `recycle_log_file_num` is non-zero, RocksDB reuses old WAL files without
+ * creating a new file, so an old encryption header/key/IV could be reused
+ * (for AES-CTR that risks keystream reuse, and the provider's invariant is
+ * violated). Callers using this provider with RocksDB must keep
+ * `rocksdb::Options::recycle_log_file_num = 0`; `PersistentQueue::create()`
+ * sets this explicitly.
  */
 class AES_CTR_EncryptionProvider: public EncryptionProvider
 {

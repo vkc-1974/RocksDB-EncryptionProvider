@@ -2,7 +2,11 @@
     "name": "rocksdb-ep",
     "version": "1.0.0",
     "dependencies": [
-        "rocksdb",
+        {
+            "name": "rocksdb",
+            "default-features": false,
+            "features": [ "zlib", "lz4", "zstd" ]
+        },
         "spdlog",
         {
             "name": "openssl",
@@ -12,5 +16,5 @@
         "boost-test",
         "boost-program-options"
     ],
-    "builtin-baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866"
+    "builtin-baseline": "69ccac13b144635f9144fc2aa83767c0b9d6a056"
 }

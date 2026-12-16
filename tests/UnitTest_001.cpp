@@ -9,8 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <new>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,6 +38,7 @@
 #undef ENCRYPTION_HEADER_VALIDATION_TESTS
 #undef PERSISTENT_QUEUE_ATOMICITY_TESTS
 #undef PERSISTENT_QUEUE_CREATE_TESTS
+#undef PERSISTENT_QUEUE_COMPRESSION_TESTS
 
 
 /* Ok */
@@ -54,6 +61,8 @@
 #define PERSISTENT_QUEUE_ATOMICITY_TESTS
 /* Ok */
 #define PERSISTENT_QUEUE_CREATE_TESTS
+/* Ok */
+#define PERSISTENT_QUEUE_COMPRESSION_TESTS
 
 /**
  * @file UnitTest_001.cpp
@@ -218,6 +227,12 @@ constexpr char TestFile_Atomicity[] = "fifo_queue.atomicity.db";
 
 /// @brief Database path for queue factory tests.
 constexpr char TestFile_Create[] = "fifo_queue.create.db";
+
+/// @brief Database path for encrypted reopen/header invariant tests.
+constexpr char TestFile_Recycle[] = "fifo_queue.recycle.db";
+
+/// @brief Database path for queue compression tests.
+constexpr char TestFile_Compression[] = "fifo_queue.compression.db";
 
 /// @brief 16-byte AES-128 test key.
 const std::string Key128 = "0123456789ABCDEF";
@@ -636,16 +651,18 @@ template <typename SerializerClass, typename DeserializerClass> void doCyclicSim
  * @brief Opens a test queue through `PersistentQueue::create()`.
  *
  * @tparam Queue_t Queue type to create.
- * @param[in] aDBFile Database path.
- * @param[in] aKey    Master key or an empty blob.
+ * @param[in] aDBFile  Database path.
+ * @param[in] aKey     Master key or an empty blob.
+ * @param[in] aOptions Queue options.
  *
  * @return The opened queue; fails the test if creation failed.
  */
 template <typename Queue_t>
 Queue_t OpenTestQueue(const std::filesystem::path& aDBFile,
-                      const ROCKSDB_NAMESPACE::AESBlob& aKey)
+                      const ROCKSDB_NAMESPACE::AESBlob& aKey,
+                      const PersistentQueueOptions& aOptions = {})
 {
-    auto sResult = Queue_t::create(aDBFile, aKey);
+    auto sResult = Queue_t::create(aDBFile, aKey, aOptions);
     BOOST_REQUIRE_MESSAGE(sResult.has_value(),
                           "Queue creation failed: [" << (sResult ? std::string() : sResult.error()) << "]");
     return std::move(*sResult);
@@ -976,6 +993,8 @@ public:
         std::filesystem::remove_all(TestFile_256, sErrorCode);
         std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
         std::filesystem::remove_all(TestFile_Create, sErrorCode);
+        std::filesystem::remove_all(TestFile_Recycle, sErrorCode);
+        std::filesystem::remove_all(TestFile_Compression, sErrorCode);
     }
 
     /**
@@ -989,6 +1008,8 @@ public:
         std::filesystem::remove_all(TestFile_256, sErrorCode);
         std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
         std::filesystem::remove_all(TestFile_Create, sErrorCode);
+        std::filesystem::remove_all(TestFile_Recycle, sErrorCode);
+        std::filesystem::remove_all(TestFile_Compression, sErrorCode);
     }
 };
 
@@ -2074,6 +2095,138 @@ using CreateQueue_t = PersistentQueue<TestData,
                                       Deserializer,
                                       PersistentQueueLimits::RocksDBMaxRawDataSize,
                                       PersistentQueueLimits::RecomendedAlignment>;
+
+/// @brief Total length of the encryption header (file prefix).
+constexpr std::size_t QueueHeaderSize = 1024;
+
+/// @brief Length of the encryption header magic (`"Encrypted"`).
+constexpr std::size_t QueueHeaderMagicLength = 9;
+
+/// @brief Offset of the format version field.
+constexpr std::size_t QueueHeaderVersionOffset = QueueHeaderMagicLength;
+
+/// @brief Offset of the flags field.
+constexpr std::size_t QueueHeaderFlagsOffset = QueueHeaderVersionOffset + 1;
+
+/// @brief Offset of the file key length field.
+constexpr std::size_t QueueHeaderKeyLengthOffset = 32;
+
+/// @brief Offset of the file key (the first byte after its length).
+constexpr std::size_t QueueHeaderKeyOffset = QueueHeaderKeyLengthOffset + 1;
+
+/// @brief Supported header format version.
+constexpr unsigned char QueueHeaderVersion = 2;
+
+/**
+ * @brief Reads the header prefix of a queue file.
+ *
+ * @param[in] aFile File path.
+ *
+ * @return Up to `QueueHeaderSize` leading bytes of the file.
+ */
+std::string ReadQueueFilePrefix(const std::filesystem::path& aFile)
+{
+    std::string sData(QueueHeaderSize, '\0');
+    std::ifstream sInput(aFile, std::ios::binary);
+    sInput.read(sData.data(), static_cast<std::streamsize>(sData.size()));
+    sData.resize(static_cast<std::size_t>(sInput.gcount()));
+    return sData;
+}
+
+/**
+ * @brief Checks that a file prefix is an authenticated v2 header.
+ *
+ * @param[in] aHeader First bytes of a file.
+ *
+ * @return `true` if the prefix has the expected magic, version and flags.
+ */
+bool HasValidEncryptionHeader(const std::string& aHeader)
+{
+    if (aHeader.size() < QueueHeaderSize) {
+        return false;
+    }
+    if (aHeader.compare(0, QueueHeaderMagicLength, "Encrypted") != 0) {
+        return false;
+    }
+    if (static_cast<unsigned char>(aHeader[QueueHeaderVersionOffset]) != QueueHeaderVersion) {
+        return false;
+    }
+    return (static_cast<unsigned char>(aHeader[QueueHeaderFlagsOffset]) & 0x01) != 0;
+}
+
+/**
+ * @brief Extracts the plain file IV from an encryption header.
+ *
+ * @param[in] aHeader Header bytes.
+ * @param[in] aKey    Master key (its length selects the header layout).
+ *
+ * @return 16-byte file IV stored in the header.
+ */
+std::string ExtractQueueFileIV(const std::string& aHeader,
+                               const std::string& aKey)
+{
+    const std::size_t sKeyLen = static_cast<unsigned char>(aHeader[QueueHeaderKeyLengthOffset]);
+    BOOST_REQUIRE_EQUAL(sKeyLen, aKey.size());
+
+    const std::size_t sIVLengthOffset = QueueHeaderKeyOffset + sKeyLen;
+    const std::size_t sIVLength = static_cast<unsigned char>(aHeader[sIVLengthOffset]);
+    BOOST_REQUIRE_EQUAL(sIVLength, 16);
+
+    return aHeader.substr(sIVLengthOffset + 1, sIVLength);
+}
+
+/**
+ * @brief Snapshots headers of all WAL and SST files in a queue directory.
+ *
+ * @param[in] aDBDir Queue database directory.
+ *
+ * @return Map from file name to its encryption header.
+ */
+std::map<std::string, std::string> SnapshotEncryptedQueueHeaders(
+    const std::filesystem::path& aDBDir)
+{
+    std::map<std::string, std::string> sHeaders;
+
+    for (const auto& sEntry: std::filesystem::directory_iterator(aDBDir)) {
+        if (!sEntry.is_regular_file()) {
+            continue;
+        }
+        const std::string sExtension = sEntry.path().extension().string();
+        if (sExtension != ".sst" && sExtension != ".log") {
+            continue;
+        }
+
+        std::string sHeader = ReadQueueFilePrefix(sEntry.path());
+        BOOST_REQUIRE_MESSAGE(HasValidEncryptionHeader(sHeader),
+                              "File [" << sEntry.path().string()
+                                       << "] does not have a valid encrypted header");
+        sHeaders.emplace(sEntry.path().filename().string(), std::move(sHeader));
+    }
+
+    return sHeaders;
+}
+
+/**
+ * @brief Collects file IVs of a header snapshot, checking uniqueness.
+ *
+ * @param[in] aHeaders Map from file name to encryption header.
+ * @param[in] aKey     Master key string.
+ *
+ * @return Set of unique file IVs.
+ */
+std::set<std::string> CollectQueueFileIVs(const std::map<std::string, std::string>& aHeaders,
+                                          const std::string& aKey)
+{
+    std::set<std::string> sIVs;
+
+    for (const auto& [sName, sHeader]: aHeaders) {
+        const std::string sIV = ExtractQueueFileIV(sHeader, aKey);
+        BOOST_REQUIRE_MESSAGE(sIVs.insert(sIV).second,
+                              "File [" << sName << "] reuses the file IV of another file");
+    }
+
+    return sIVs;
+}
 } // namespace
 
 BOOST_AUTO_TEST_CASE(test_case_001)
@@ -2170,6 +2323,334 @@ BOOST_AUTO_TEST_CASE(test_case_004)
     BOOST_REQUIRE((*sReopened).empty() == true);
 }
 
+BOOST_AUTO_TEST_CASE(test_case_005)
+{
+    //
+    // Reopening an encrypted queue and appending data must create files with
+    // fresh encryption headers/IVs, while preserving the old FIFO contents
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Recycle, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sKey(Key128);
+
+    std::map<std::string, std::string> sHeadersBefore;
+    std::set<std::string> sIVsBefore;
+    {
+        CreateQueue_t sQueue = OpenTestQueue<CreateQueue_t>(TestFile_Recycle, sKey);
+        for (std::size_t sIdx = 0; sIdx < 4; ++sIdx) {
+            BOOST_REQUIRE(sQueue.enqueue(TestArray[sIdx]) == true);
+        }
+        BOOST_REQUIRE(sQueue.flush() == true);
+
+        sHeadersBefore = SnapshotEncryptedQueueHeaders(TestFile_Recycle);
+        BOOST_REQUIRE(sHeadersBefore.empty() == false);
+        sIVsBefore = CollectQueueFileIVs(sHeadersBefore, Key128);
+    }
+
+    std::map<std::string, std::string> sHeadersAfter;
+    {
+        CreateQueue_t sQueue = OpenTestQueue<CreateQueue_t>(TestFile_Recycle, sKey);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[4]) == true);
+        BOOST_REQUIRE(sQueue.enqueue(TestArray[5]) == true);
+        BOOST_REQUIRE(sQueue.flush() == true);
+
+        sHeadersAfter = SnapshotEncryptedQueueHeaders(TestFile_Recycle);
+        BOOST_REQUIRE(sHeadersAfter.empty() == false);
+        const std::set<std::string> sIVsAfter = CollectQueueFileIVs(sHeadersAfter, Key128);
+
+        std::size_t sNewFiles = 0;
+        for (const auto& [sName, sHeader]: sHeadersAfter) {
+            if (sHeadersBefore.contains(sName)) {
+                continue;
+            }
+            ++sNewFiles;
+            const std::string sIV = ExtractQueueFileIV(sHeader, Key128);
+            BOOST_REQUIRE_MESSAGE(sIVsBefore.contains(sIV) == false,
+                                  "New file [" << sName << "] reused an encryption IV of an old file");
+        }
+        BOOST_REQUIRE(sNewFiles > 0);
+        (void)sIVsAfter;
+    }
+
+    {
+        CreateQueue_t sQueue = OpenTestQueue<CreateQueue_t>(TestFile_Recycle, sKey);
+        TestData sValue;
+        for (std::size_t sIdx = 0; sIdx < 6; ++sIdx) {
+            BOOST_REQUIRE(sQueue.fetch(sValue) == CreateQueue_t::FetchResult::Ok);
+            BOOST_REQUIRE(sValue.field1_ == TestArray[sIdx].field1_);
+            BOOST_REQUIRE(sValue.field2_ == TestArray[sIdx].field2_);
+            BOOST_REQUIRE(sValue.field3_ == TestArray[sIdx].field3_);
+            BOOST_REQUIRE(std::abs(sValue.field4_ - TestArray[sIdx].field4_) <= Epsylon);
+            BOOST_REQUIRE(sValue.field5_ == TestArray[sIdx].field5_);
+            BOOST_REQUIRE(sQueue.pop() == true);
+        }
+        BOOST_REQUIRE(sQueue.empty() == true);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_006)
+{
+    //
+    // Unknown compression enum values are rejected before opening RocksDB
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Create, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    PersistentQueueOptions sOptions;
+    sOptions.compression = static_cast<PersistentQueueCompression>(99);
+
+    const auto sResult = CreateQueue_t::create(TestFile_Create, sEmptyKey, sOptions);
+    BOOST_REQUIRE(sResult.has_value() == false);
+    BOOST_REQUIRE(sResult.error().find("compression") != std::string::npos);
+    BOOST_REQUIRE(std::filesystem::exists(TestFile_Create, sErrorCode) == false);
+}
+
 BOOST_AUTO_TEST_SUITE_END();
 #endif //  PERSISTENT_QUEUE_CREATE_TESTS
+// ======================================================================
+
+// ======================================================================
+#ifdef PERSISTENT_QUEUE_COMPRESSION_TESTS
+BOOST_FIXTURE_TEST_SUITE(PersistentQueue_Compression_test_suite,
+                         TestSuiteFixture_PersistentQueue);
+
+namespace
+{
+using CompressionQueue_t = PersistentQueue<TestData,
+                                           Serializer,
+                                           Deserializer,
+                                           PersistentQueueLimits::RocksDBMaxRawDataSize,
+                                           PersistentQueueLimits::RecomendedAlignment>;
+
+/**
+ * @brief Builds a large, highly compressible test element.
+ *
+ * @return Test element with repetitive strings.
+ */
+TestData MakeCompressibleTestData()
+{
+    TestData sData = TestArray[1];
+    sData.field1_ = std::string(24 * 1024, 'T');
+    sData.field2_ = std::string(8 * 1024, 'M');
+    return sData;
+}
+
+/**
+ * @brief Sums the sizes of all SST files in a queue directory.
+ *
+ * @param[in] aDBDir Queue database directory.
+ *
+ * @return Total SST file size in bytes.
+ */
+std::size_t MeasureSstBytes(const std::filesystem::path& aDBDir)
+{
+    std::size_t sBytes = 0;
+    for (const auto& sEntry: std::filesystem::directory_iterator(aDBDir)) {
+        if (sEntry.is_regular_file() && sEntry.path().extension() == ".sst") {
+            sBytes += static_cast<std::size_t>(sEntry.file_size());
+        }
+    }
+    return sBytes;
+}
+
+/**
+ * @brief Writes compressible records into a queue and measures SSTs.
+ *
+ * Also checks that the queue survives close/reopen and reads back the data
+ * correctly with the selected compression algorithm. Works for both
+ * encrypted (non-empty key) and plain (empty key) queues.
+ *
+ * @param[in] aKey     Master key or an empty blob.
+ * @param[in] aOptions Queue options.
+ *
+ * @return Total size of the created SST files in bytes.
+ */
+std::size_t MeasureQueueSstBytes(const ROCKSDB_NAMESPACE::AESBlob& aKey,
+                                 const PersistentQueueOptions& aOptions)
+{
+    constexpr std::size_t ElementCount = 16;
+
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Compression, sErrorCode);
+
+    const TestData sPayload = MakeCompressibleTestData();
+    std::size_t sSstBytes = 0;
+
+    {
+        CompressionQueue_t sQueue =
+            OpenTestQueue<CompressionQueue_t>(TestFile_Compression, aKey, aOptions);
+        for (std::size_t sIdx = 0; sIdx < ElementCount; ++sIdx) {
+            BOOST_REQUIRE(sQueue.enqueue(sPayload) == true);
+        }
+        BOOST_REQUIRE(sQueue.flush() == true);
+        sSstBytes = MeasureSstBytes(TestFile_Compression);
+    }
+
+    BOOST_REQUIRE(sSstBytes > 0);
+
+    {
+        CompressionQueue_t sQueue =
+            OpenTestQueue<CompressionQueue_t>(TestFile_Compression, aKey, aOptions);
+        TestData sValue;
+        BOOST_REQUIRE(sQueue.fetch(sValue) == CompressionQueue_t::FetchResult::Ok);
+        BOOST_REQUIRE(sValue.field1_ == sPayload.field1_);
+        BOOST_REQUIRE(sValue.field2_ == sPayload.field2_);
+        BOOST_REQUIRE(sQueue.pop() == true);
+    }
+
+    return sSstBytes;
+}
+
+/**
+ * @brief Returns a short name of a compression option for test messages.
+ *
+ * @param[in] aCompression Compression option.
+ *
+ * @return Human-readable option name.
+ */
+const char* CompressionName(const PersistentQueueCompression aCompression)
+{
+    switch (aCompression) {
+        case PersistentQueueCompression::None:
+            return "None";
+        case PersistentQueueCompression::Zlib:
+            return "Zlib";
+        case PersistentQueueCompression::Lz4:
+            return "Lz4";
+        case PersistentQueueCompression::Zstd:
+            return "Zstd";
+    }
+    return "Unknown";
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_case_001)
+{
+    //
+    // Every supported compression option must round-trip through both a plain
+    // and an encrypted queue, including close/reopen (decompression after
+    // decryption), i.e. compression is independent of encryption
+    //
+    constexpr std::array<PersistentQueueCompression, 4> Compressions = {
+        PersistentQueueCompression::None,
+        PersistentQueueCompression::Zlib,
+        PersistentQueueCompression::Lz4,
+        PersistentQueueCompression::Zstd
+    };
+
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    const ROCKSDB_NAMESPACE::AESBlob sEncryptedKey(Key128);
+    const ROCKSDB_NAMESPACE::AESBlob* const Keys[] = {&sEmptyKey, &sEncryptedKey};
+
+    for (const ROCKSDB_NAMESPACE::AESBlob* pKey: Keys) {
+        for (const PersistentQueueCompression sCompression: Compressions) {
+            std::error_code sErrorCode;
+            std::filesystem::remove_all(TestFile_Compression, sErrorCode);
+
+            PersistentQueueOptions sOptions;
+            sOptions.compression = sCompression;
+
+            {
+                CompressionQueue_t sQueue =
+                    OpenTestQueue<CompressionQueue_t>(TestFile_Compression, *pKey, sOptions);
+                for (const auto& sOriginal: TestArray) {
+                    BOOST_REQUIRE(sQueue.enqueue(sOriginal) == true);
+                }
+                BOOST_REQUIRE(sQueue.flush() == true);
+            }
+
+            {
+                CompressionQueue_t sQueue =
+                    OpenTestQueue<CompressionQueue_t>(TestFile_Compression, *pKey, sOptions);
+                TestData sValue;
+                for (const auto& sOriginal: TestArray) {
+                    BOOST_REQUIRE(sQueue.fetch(sValue) == CompressionQueue_t::FetchResult::Ok);
+                    BOOST_REQUIRE(sValue.field1_ == sOriginal.field1_);
+                    BOOST_REQUIRE(sValue.field2_ == sOriginal.field2_);
+                    BOOST_REQUIRE(sValue.field3_ == sOriginal.field3_);
+                    BOOST_REQUIRE(std::abs(sValue.field4_ - sOriginal.field4_) <= Epsylon);
+                    BOOST_REQUIRE(sValue.field5_ == sOriginal.field5_);
+                    BOOST_REQUIRE(sQueue.pop() == true);
+                }
+                BOOST_REQUIRE(sQueue.empty() == true);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_002)
+{
+    //
+    // Compression must reduce SST size for repetitive data for both plain
+    // and encrypted queues (compression happens before encryption)
+    //
+    constexpr std::array<PersistentQueueCompression, 3> Compressions = {
+        PersistentQueueCompression::Zlib,
+        PersistentQueueCompression::Lz4,
+        PersistentQueueCompression::Zstd
+    };
+
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    const ROCKSDB_NAMESPACE::AESBlob sEncryptedKey(Key128);
+    const ROCKSDB_NAMESPACE::AESBlob* const Keys[] = {&sEmptyKey, &sEncryptedKey};
+
+    PersistentQueueOptions sNoneOptions;
+    sNoneOptions.compression = PersistentQueueCompression::None;
+
+    for (const ROCKSDB_NAMESPACE::AESBlob* pKey: Keys) {
+        const std::size_t sNoneBytes = MeasureQueueSstBytes(*pKey, sNoneOptions);
+
+        for (const PersistentQueueCompression sCompression: Compressions) {
+            PersistentQueueOptions sOptions;
+            sOptions.compression = sCompression;
+
+            const auto sStart = std::chrono::steady_clock::now();
+            const std::size_t sCompressedBytes =
+                MeasureQueueSstBytes(*pKey, sOptions);
+            const auto sElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - sStart);
+
+            BOOST_TEST_MESSAGE("Queue compression [" << CompressionName(sCompression)
+                                 << "] (" << (pKey == &sEncryptedKey ? "encrypted" : "plain")
+                                 << "): SST bytes = [" << sCompressedBytes
+                                 << "] vs none = [" << sNoneBytes
+                                 << "], elapsed = [" << sElapsed.count() << "] ms");
+
+            BOOST_REQUIRE_MESSAGE(sCompressedBytes * 2 < sNoneBytes,
+                                  "Compression option [" << CompressionName(sCompression)
+                                                         << "] did not reduce SST size: ["
+                                                         << sCompressedBytes << "] vs ["
+                                                         << sNoneBytes << "]");
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(test_case_003)
+{
+    //
+    // Default queue options enable zlib compression independently of the
+    // encryption key
+    //
+    const PersistentQueueOptions sDefaultOptions;
+    BOOST_REQUIRE(sDefaultOptions.compression == PersistentQueueCompression::Zlib);
+
+    PersistentQueueOptions sNoneOptions;
+    sNoneOptions.compression = PersistentQueueCompression::None;
+
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+    const ROCKSDB_NAMESPACE::AESBlob sEncryptedKey(Key128);
+
+    const std::size_t sPlainNone = MeasureQueueSstBytes(sEmptyKey, sNoneOptions);
+    const std::size_t sPlainDefault = MeasureQueueSstBytes(sEmptyKey, sDefaultOptions);
+    BOOST_REQUIRE(sPlainDefault * 2 < sPlainNone);
+
+    const std::size_t sEncryptedNone = MeasureQueueSstBytes(sEncryptedKey, sNoneOptions);
+    const std::size_t sEncryptedDefault = MeasureQueueSstBytes(sEncryptedKey, sDefaultOptions);
+    BOOST_REQUIRE(sEncryptedDefault * 2 < sEncryptedNone);
+}
+
+BOOST_AUTO_TEST_SUITE_END();
+#endif //  PERSISTENT_QUEUE_COMPRESSION_TESTS
 // ======================================================================

@@ -357,7 +357,7 @@ Status AES_CTR_EncryptionProvider::WriteEncryptionHeader(char* aPrefixBuf,
     std::memset(sPtr, 0, EncryptionHeaderHmacOffset - static_cast<std::size_t>(sPtr - aPrefixBuf));
 
     //
-    // * Authenticate the header (including the file name) with HMAC-SHA256
+    // * Authenticate the header with HMAC-SHA256
     HMACBody_t sHmac;
     sStatus = ComputeHeaderHmac(aPrefixBuf,
                                 EncryptionHeaderHmacOffset,

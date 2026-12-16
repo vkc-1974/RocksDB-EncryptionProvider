@@ -29,6 +29,7 @@ set(TEST_SUITES
     Encryption_Header_Validation_test_suite
     PersistentQueue_Atomicity_test_suite
     PersistentQueue_Create_test_suite
+    PersistentQueue_Compression_test_suite
 )
 
 set(SERIAL_TEST_SUITES
@@ -38,6 +39,7 @@ set(SERIAL_TEST_SUITES
     Cyclic_Reopen_Encrypted_Persistent_Queue_test_suite
     PersistentQueue_Atomicity_test_suite
     PersistentQueue_Create_test_suite
+    PersistentQueue_Compression_test_suite
 )
 
 foreach(suite IN LISTS TEST_SUITES)

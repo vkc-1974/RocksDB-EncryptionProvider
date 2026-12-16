@@ -25,6 +25,9 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 - `VCPKG_ROOT` should point to the vcpkg installation directory (e.g. `/home/vkc/Development/vcpkg`).
 - Dependencies are declared in `vcpkg.json` (manifest mode, versions pinned by
   `builtin-baseline`). They are installed automatically when CMake is configured.
+- The RocksDB port is requested with `default-features: false` and the `zlib`,
+  `lz4` and `zstd` compression features enabled (compression libraries come from
+  vcpkg, not the system).
 - Optional manual install: `vcpkg install --triplet x64-linux`
 - Versions currently used by the baseline: RocksDB 11.14.0, spdlog 1.17.0,
   OpenSSL 3.5.10, Boost 1.92.0 (serialization, test, program_options).
@@ -92,6 +95,11 @@ treated as errors.
   temporary name and renames them, so the name is not stable associated data.
 - Version 1 headers (unversioned, unauthenticated) are no longer accepted;
   databases created by older versions must be recreated or migrated.
+- Every file must be created from scratch: the provider generates a random
+  per-file key and IV only in `CreateNewPrefix()`, so files must never be
+  recycled in place. `PersistentQueue::create()` explicitly sets
+  `recycle_log_file_num = 0`; callers using the provider with RocksDB directly
+  must keep that option at `0` as well.
 - Ciphertext data is still plain AES-CTR: data tampering is not detected, only
   header tampering is.
 
@@ -104,6 +112,13 @@ treated as errors.
   batch, so the queue state is crash-consistent.
 - Databases created before this change (native-endian counters) are not
   compatible.
+- `PersistentQueue::create()` accepts `PersistentQueueOptions`. Compression is
+  selected independently of encryption via `PersistentQueueCompression`
+  (`None`, `Zlib`, `Lz4`, `Zstd`; default `Zlib`). RocksDB compresses SST
+  blocks before they reach the encryption environment, so compression works on
+  encrypted and plain queues alike; WAL and MANIFEST files are not compressed.
+  If the linked RocksDB library lacks the selected algorithm, `create()` fails
+  with the RocksDB error status rather than silently falling back.
 
 ## Reader / Writer
 
@@ -136,5 +151,8 @@ treated as errors.
   such an error instead of looping.
 - The queue is crash-consistent (atomic batches, big-endian counters) and
   covered by reopen/atomicity tests.
+- Compression (`Zlib`, `Lz4`, `Zstd`) is covered by plain/encrypted round-trip
+  and SST-size tests; the header/file-lifecycle invariant is covered by an
+  encrypted reopen+append test that checks fresh per-file IVs.
 - Not yet implemented: data authentication (AEAD), multi-threaded queue access,
   queue database directory auto-creation in the CLI apps, and key rotation.

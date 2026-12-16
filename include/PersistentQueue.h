@@ -52,6 +52,43 @@ constexpr std::size_t RecomendedAlignment = 16;
 } // namespace PersistentQueueLimits
 
 /**
+ * @brief Compression algorithm applied to queue RocksDB data blocks.
+ *
+ * The selected algorithm is translated to the corresponding RocksDB
+ * `CompressionType` in `PersistentQueue::create()`. Compression is independent
+ * of the encryption provider: RocksDB compresses SST blocks before they are
+ * passed to the file environment, so encrypted queues benefit from compression
+ * as well.
+ */
+enum class PersistentQueueCompression: int
+{
+    None = 0, /**< No compression (`rocksdb::kNoCompression`). */
+    Zlib = 1, /**< zlib/deflate compression (`rocksdb::kZlibCompression`). */
+    Lz4 = 2,  /**< LZ4 fast compression (`rocksdb::kLZ4Compression`). */
+    Zstd = 3  /**< Zstandard compression (`rocksdb::kZSTD`). */
+};
+
+/**
+ * @brief Options used by `PersistentQueue::create()` when opening a queue.
+ */
+struct PersistentQueueOptions
+{
+    /**
+     * @brief Compression applied to RocksDB SST blocks.
+     *
+     * Compression is enabled by default and does not depend on whether a
+     * master encryption key is provided. If the RocksDB library linked into
+     * the application was built without the selected compression algorithm,
+     * `PersistentQueue::create()` fails with the RocksDB error status instead
+     * of silently falling back to another algorithm.
+     *
+     * @note WAL and MANIFEST files are never compressed by RocksDB; only SST
+     *       files are affected.
+     */
+    PersistentQueueCompression compression = PersistentQueueCompression::Zlib;
+};
+
+/**
  * @brief Validates a queue element serializer.
  *
  * A serializer must be callable as `aS(aValue, aAlignment, aBufferSize)` and
@@ -137,6 +174,19 @@ concept ValidDeserializer = requires(D aD,
  * environment is wrapped with `AES_CTR_EncryptionProvider`, thus all files of
  * the database are encrypted with AES-CTR.
  *
+ * @par Compression
+ * `PersistentQueueOptions::compression` is passed to RocksDB independently of
+ * encryption (default `PersistentQueueCompression::Zlib`). RocksDB compresses
+ * SST blocks before they reach the encryption provider, so compression works
+ * for both plain and encrypted queues. WAL and MANIFEST files are not
+ * compressed by RocksDB.
+ *
+ * @par File recycling
+ * `create()` explicitly sets `recycle_log_file_num = 0`. The encryption
+ * provider generates a fresh per-file key and IV only in `CreateNewPrefix()`,
+ * i.e. when a new file is created; reusing a WAL file in place would reuse an
+ * old header/key/IV and violate that invariant.
+ *
  * @warning Not thread-safe: all methods must be called from a single thread.
  *
  * @tparam T              Queue element type (must be serializable).
@@ -196,21 +246,25 @@ public:
      * empty queue). If @p aKey is not empty, the database files are encrypted
      * with AES-CTR using @p aKey as the master key.
      *
-     * @param[in] aDBFile Path to the RocksDB database directory.
-     * @param[in] aKey    Master encryption key (16/24/32 bytes) or an empty
-     *                    blob to disable encryption.
+     * @param[in] aDBFile  Path to the RocksDB database directory.
+     * @param[in] aKey     Master encryption key (16/24/32 bytes) or an empty
+     *                     blob to disable encryption.
+     * @param[in] aOptions Queue options (compression algorithm). Defaults to
+     *                     zlib compression enabled.
      *
      * @return `std::expected` holding the opened queue on success, or a
      *         human-readable error message if the key length is unsupported,
-     *         the database cannot be opened, the counters cannot be read or
-     *         are malformed, or the counters cannot be persisted.
+     *         the compression option is invalid or unsupported by the linked
+     *         RocksDB, the database cannot be opened, the counters cannot be
+     *         read or are malformed, or the counters cannot be persisted.
      *
      * @note No handle is left open on failure: the database is owned by a
      *       local pointer until every initialization step succeeds.
      */
     static std::expected<PersistentQueue, std::string> create(
         const std::filesystem::path& aDBFile,
-        const ROCKSDB_NAMESPACE::AESBlob& aKey);
+        const ROCKSDB_NAMESPACE::AESBlob& aKey,
+        const PersistentQueueOptions& aOptions = {});
 
     /**
      * @brief Flushes the database and synchronises the WAL.
@@ -490,6 +544,36 @@ private:
     /// @brief Constructs a closed queue; used internally by `create()`.
     PersistentQueue() = default;
 
+    /**
+     * @brief Translates a public compression option to RocksDB's enum.
+     *
+     * @param[in]  aCompression Public queue compression option.
+     * @param[out] aResult      RocksDB compression type on success; untouched
+     *                          on failure.
+     *
+     * @return `true` if @p aCompression is a known option, `false` otherwise.
+     */
+    static bool toRocksDBCompression(const PersistentQueueCompression aCompression,
+                                     rocksdb::CompressionType& aResult)
+    {
+        switch (aCompression) {
+            case PersistentQueueCompression::None:
+                aResult = rocksdb::kNoCompression;
+                return true;
+            case PersistentQueueCompression::Zlib:
+                aResult = rocksdb::kZlibCompression;
+                return true;
+            case PersistentQueueCompression::Lz4:
+                aResult = rocksdb::kLZ4Compression;
+                return true;
+            case PersistentQueueCompression::Zstd:
+                aResult = rocksdb::kZSTD;
+                return true;
+        }
+
+        return false;
+    }
+
     /// @brief RocksDB key of the head counter.
     static constexpr char HeadCounterKey[] = "meta:HEAD";
 
@@ -678,7 +762,8 @@ requires ValidSerializer<Serializer, T> && ValidDeserializer<Deserializer, T>
 std::expected<PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlgnmentValue>, std::string>
 PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlgnmentValue>::create(
     const std::filesystem::path& aDBFile,
-    const ROCKSDB_NAMESPACE::AESBlob& aKey)
+    const ROCKSDB_NAMESPACE::AESBlob& aKey,
+    const PersistentQueueOptions& aOptions)
 {
     if (!aKey.empty() &&
         ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.getLength(),
@@ -688,15 +773,28 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlgnmentValue>::cre
                                            aKey.getLength()));
     }
 
+    rocksdb::CompressionType sCompression = rocksdb::kNoCompression;
+    if (toRocksDBCompression(aOptions.compression, sCompression) == false) {
+        return std::unexpected(std::format("[{0:s}] Unsupported compression option [{1:d}]",
+                                           __FUNCTION__,
+                                           static_cast<int>(aOptions.compression)));
+    }
+
     rocksdb::Options sOptions;
     sOptions.create_if_missing = true;
+    //
+    // Note: every logical file must be created from scratch because the
+    //       encryption provider generates a fresh file key and IV only in
+    //       `CreateNewPrefix()`. Reusing a WAL file in place would reuse its
+    //       old header/key/IV, so WAL recycling is explicitly disabled.
+    sOptions.recycle_log_file_num = 0;
+    sOptions.compression = sCompression;
 
     if (!aKey.empty()) {
         auto sEncryptionProvider = std::make_shared<ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider>(aKey);
         auto sBaseEnv = ROCKSDB_NAMESPACE::Env::Default();
         auto sEncryptedEnv = ROCKSDB_NAMESPACE::NewEncryptedEnv(sBaseEnv, sEncryptionProvider);
         sOptions.env = sEncryptedEnv;
-        sOptions.compression = rocksdb::kNoCompression;
     }
 
     //
