@@ -6,7 +6,7 @@ endif()
 set(ROCKSDB_EP_TEST_TMPDIR "${default_test_tmpdir}" CACHE PATH
     "Base directory for isolated RocksDB-EncryptionProvider test data")
 
-add_executable(UnitTest_001
+add_executable(TestMain
     TestMain.cpp
     BlockCipherTests.cpp
     StreamCipherTests.cpp
@@ -19,16 +19,16 @@ add_executable(UnitTest_001
 )
 
 if (MSVC)
-  target_compile_options(UnitTest_001 PRIVATE /utf-8)
+  target_compile_options(TestMain PRIVATE /utf-8)
 endif()
 
-target_include_directories(UnitTest_001 PRIVATE
+target_include_directories(TestMain PRIVATE
     ${PROJECT_SOURCE_DIR}/apps
     ${PROJECT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
-target_link_libraries(UnitTest_001
+target_link_libraries(TestMain
     PRIVATE
     rocksdb-ep
     Boost::serialization
@@ -68,7 +68,7 @@ foreach(suite IN LISTS TEST_SUITES)
   file(MAKE_DIRECTORY "${suite_tmp_dir}")
 
   add_test(NAME ${suite}
-      COMMAND UnitTest_001
+      COMMAND TestMain
               --run_test=${suite}
               --log_level=nothing
               --detect_memory_leaks=0)

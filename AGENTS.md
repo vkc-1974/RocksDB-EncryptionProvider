@@ -2,9 +2,11 @@
 
 ## Project overview
 
-`RocksDB-EncryptionProvider` — AES-CTR Encryption Provider for RocksDB with a persistent FIFO queue
-on top of RocksDB. Source code was originally taken from the `BlindSpotAgent` project
-(`ScnSoft/E7/blindspotagent/agent/core`).
+`RocksDB-EncryptionProvider` is an AES-CTR Encryption Provider for RocksDB with
+a persistent FIFO queue built on top of it. It implements Envelope Encryption using an
+arbitrary Data Encryption Key (DEK), which in turn is encrypted with a master key
+(Key Encryption Key, or KEK).
+
 
 ## Stack
 
@@ -13,7 +15,7 @@ on top of RocksDB. Source code was originally taken from the `BlindSpotAgent` pr
 - vcpkg (x64-linux triplet): rocksdb 11.14.0, spdlog 1.17.0, openssl 3.5.10, boost 1.92.0
   (serialization, test, program_options)
 - OpenSSL 3.x (EVP AES-CTR), Boost.Serialization, Boost.Test, Boost.ProgramOptions, spdlog
-- Generator: Ninja
+- Generator: GNU Make
 
 ## Layout
 
@@ -22,7 +24,7 @@ on top of RocksDB. Source code was originally taken from the `BlindSpotAgent` pr
 - `src/` — implementations; static library `rocksdb-ep`
   (PUBLIC include dir `${CMAKE_CURRENT_SOURCE_DIR}/../include`, PUBLIC link libs: `RocksDB::rocksdb`,
   `spdlog::spdlog`, `OpenSSL::Crypto`)
-- `tests/` — `TestMain.cpp` (Boost.Test runner) and thematic test translation units; target: `UnitTest_001`
+- `tests/` — `TestMain.cpp` (Boost.Test runner) and thematic test translation units; target: `TestMain`
 - `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `PersistenceQueueMessage.h`
   (payload + serializer/deserializer for the persistent queue messages)
 - `cmake/utils.cmake`, `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `README.md`
@@ -37,7 +39,7 @@ cmake --build --preset linux
 ctest --test-dir build/linux -C Release
 ```
 
-Binaries: `build/bin/UnitTest_001`, `build/bin/QueueWriter`, `build/bin/QueueReader`.
+Binaries: `build/bin/TestMain`, `build/bin/QueueWriter`, `build/bin/QueueReader`.
 
 ## Key API notes
 

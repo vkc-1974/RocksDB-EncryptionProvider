@@ -329,8 +329,11 @@ private:
  *
  * @note Prefer `AES_CTR_CipherStream` for file-like data: it supports random
  *       access by offset and creates a fresh context per call.
+ *
+ * @note This public class is explicitly `final`: callers can use composition,
+ *       while the RocksDB `BlockCipher` interface remains the inheritance point.
  */
-class AESBlockCipher: public BlockCipher
+class AESBlockCipher final: public BlockCipher
 {
 public:
     /// @brief Owning pointer to an OpenSSL cipher context.

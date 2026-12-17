@@ -1,2 +1,2 @@
-#define BOOST_TEST_MODULE UnitTest_001
+#define BOOST_TEST_MODULE TestMain
 #include <boost/test/unit_test.hpp>

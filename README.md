@@ -1,14 +1,13 @@
 # RocksDB-EncryptionProvider
 
 AES-CTR Encryption Provider for [RocksDB](https://github.com/facebook/rocksdb) with a persistent
-FIFO queue on top of RocksDB.
+FIFO queue on top of RocksDB. It implements Envelope Encryption using an arbitrary Data Encryption
+Key (DEK), which in turn is encrypted with a master key (Key Encryption Key, or KEK).
 
-The project was created from code snippets of the `BlindSpotAgent` project (source:
-`ScnSoft/E7/blindspotagent/agent/core`).
 
 ## Overview
 
-- `AESBlockCipher` - block cipher (AES) built on the OpenSSL EVP API.
+- `AESBlockCipher` - final public block-cipher implementation (AES) built on the OpenSSL EVP API.
 - `AES_CTR_CipherStream` - AES-CTR cipher stream with random access at block level.
 - `AES_CTR_EncryptionProvider` - RocksDB encryption provider (AES-CTR) with per-file encryption
   headers, configurable via `AES_EncryptionProviderOptions` and created through a non-throwing
@@ -41,7 +40,7 @@ The project was created from code snippets of the `BlindSpotAgent` project (sour
 - Build: `cmake --build --preset linux --parallel "$(nproc)"`
 - The project builds with `-Wall -Wextra` and no warnings in its own targets.
 - Binaries:
-  - Unit tests: `build/bin/UnitTest_001`
+  - Test binary: `build/bin/TestMain`
   - Queue writer: `build/bin/QueueWriter`
   - Queue reader: `build/bin/QueueReader`
 
@@ -87,11 +86,16 @@ treated as errors.
 
 ## Run Unit Tests
 
-- `ctest --test-dir build/linux -C Release`
+- `ctest --test-dir build/linux -C Release -j "$(nproc)"`
 - Every Boost.Test suite is registered as a separate CTest test
-  (`ctest --test-dir build/linux -N` lists them).
+  (`ctest --test-dir build/linux -N` lists 27 unit/E2E tests).
+- Tests are split into thematic translation units, with `TestMain.cpp` as the
+  Boost.Test runner and `TestSupport.hpp` containing shared test helpers.
+- Queue and suite databases use isolated CTest working directories. Set
+  `ROCKSDB_EP_TEST_TMPDIR` during CMake configuration to override the base
+  test directory; `TMPDIR` is honored by default.
 - One suite can be run directly, e.g.
-  `./build/bin/UnitTest_001 --run_test=Encryption_Header_Validation_test_suite`.
+  `./build/bin/TestMain --run_test=Encryption_Header_Validation_test_suite`.
 
 ## Encryption header
 
@@ -187,8 +191,8 @@ performs read-modify-write sequences without internal synchronization. All queue
 called from one thread; use an external mutex wrapper if multi-threaded access is required.
 `AES_CTR_EncryptionProvider` methods are safe to call as required by RocksDB, and
 `AES_CTR_CipherStream` creates a fresh OpenSSL context per call, so a stream instance is
-thread-safe for encryption/decryption. `AESBlockCipher` keeps mutable OpenSSL contexts and is
-**not** thread-safe.
+thread-safe for encryption/decryption. `AESBlockCipher` remains public, is marked `final`, keeps
+mutable OpenSSL contexts and is **not** thread-safe.
 
 ## Reader / Writer
 
@@ -259,6 +263,8 @@ final `close()` flush/WAL sync).
 - `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a failed
   read/deserialization (`Error`); `QueueReader` exits with code `2` on such an error instead of
   looping.
+- Deferred design work is tracked in `TODO.md` (independent DB-open metadata,
+  authenticated data, master-key rotation and a thread-safe queue wrapper).
 - The queue is crash-consistent (atomic batches, big-endian counters) and covered by
   reopen/atomicity tests.
 - Compression (`Zlib`, `Lz4`, `Zstd`) is covered by plain/encrypted round-trip and SST-size tests;
