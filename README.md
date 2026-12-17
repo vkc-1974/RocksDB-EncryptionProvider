@@ -134,7 +134,9 @@ explicitly sets `recycle_log_file_num = 0`; callers using the provider with Rock
 keep that option at `0` as well.
 
 The provider supports only `AES_EncryptionCipher::AES_CTR`; any other `cipher` value is rejected
-by `AES_CTR_EncryptionProvider::Create()` and `PersistentQueue::create()`.
+by `AES_CTR_EncryptionProvider::Create()` and `PersistentQueue::create()`. The cipher is validated
+in both encrypted and plaintext modes; in plaintext mode (empty key) the remaining encryption
+options are ignored and a warning is logged if they differ from their defaults.
 
 Ciphertext data is still plain AES-CTR: data tampering is not detected, only header tampering is.
 Exceptions never propagate out of the overridden RocksDB encryption-provider methods; all errors
@@ -147,14 +149,19 @@ are returned as `rocksdb::Status`.
 - `AES_CTR_EncryptionProvider::Create()` validates the key, cipher and prefix length without
   throwing and returns `std::expected<std::shared_ptr<AES_CTR_EncryptionProvider>, std::string>`.
 - `PersistentQueue::create()` owns the encrypted RocksDB environment and releases the database
-  handle before the environment (and its provider) on `close()` or destruction.
+  handle before the environment (and its provider) on `close()` or destruction. `close()` returns
+  `bool` (`false` if the final flush/WAL sync failed; the handle is still released) and is
+  idempotent; the destructor ignores its result.
 - The CLI apps derive a 32-byte AES-256 key from a passphrase with PBKDF2-HMAC-SHA256
   (100000 iterations, fixed application salt `RocksDB-EncryptionProvider/PersistentQueue/v1`).
   There is no default key.
 
 ## Queue persistence format
 
-- FIFO counters (`meta:HEAD`, `meta:TAIL`) are stored as 8-byte big-endian values.
+- FIFO counters (`meta:HEAD`, `meta:TAIL`) are stored as 8-byte big-endian values. Counter values
+  must be non-zero and satisfy `HEAD <= TAIL`; zero counters or `HEAD > TAIL` are rejected as
+  corruption on open. Counters are monotonic and never reset, so a database accepts at most
+  `2^64 - 2` elements over its lifetime; `enqueue()` refuses to wrap `TAIL`.
 - `meta:PAYLOAD_VERSION` stores the serialized payload format version as a 4-byte big-endian
   value. It is mandatory: a fresh database is initialized with the version and both counters in
   one synchronous batch, and databases with a missing, zero, malformed or mismatched

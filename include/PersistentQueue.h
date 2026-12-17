@@ -8,6 +8,7 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <string>
 #include <system_error>
@@ -104,9 +105,11 @@ struct PersistentQueueOptions
     /**
      * @brief Encryption provider options used when a master key is supplied.
      *
-     * Ignored when `PersistentQueue::create()` receives an empty key. The
-     * cipher, prefix length, key id and header authentication settings must
-     * match when reopening an encrypted queue.
+     * Ignored when `PersistentQueue::create()` receives an empty key: the queue
+     * is opened in plaintext and only the `cipher` value is still validated
+     * (a warning is logged if the other options differ from their defaults, to
+     * flag a missing key). The cipher, prefix length, key id and header
+     * authentication settings must match when reopening an encrypted queue.
      */
     ROCKSDB_NAMESPACE::AES_EncryptionProviderOptions encryption;
 };
@@ -197,14 +200,21 @@ concept ValidDeserializer = requires(D aD,
  * reopen the version is mandatory and must match
  * `PersistentQueueOptions::payloadVersion`; a database missing
  * `meta:PAYLOAD_VERSION`, missing a counter, or carrying a different version
- * is rejected as corrupted/incomplete.
+ * is rejected as corrupted/incomplete. Counter values must be non-zero and
+ * satisfy `HEAD <= TAIL`; any other combination is rejected as corruption.
+ * Because the counters are monotonic and never reset, a database accepts at
+ * most `2^64 - 2` elements over its entire lifetime; `enqueue()` refuses to
+ * wrap `TAIL` instead of producing duplicate/out-of-order keys.
  *
  * @par Encryption
  * If a non-empty master key is passed to `create()`, the RocksDB environment
  * is wrapped with `AES_CTR_EncryptionProvider` configured by
  * `PersistentQueueOptions::encryption`, thus all files of the database are
  * encrypted with AES-CTR. The encrypted environment is owned by the queue and
- * released after the RocksDB handle is closed.
+ * released after the RocksDB handle is closed. When the key is empty the queue
+ * is opened in plaintext mode and the encryption options are ignored (a
+ * warning is logged if they differ from the defaults, to catch a missing key).
+ * The `cipher` value itself is validated in both modes.
  *
  * @par Compression
  * `PersistentQueueOptions::compression` is passed to RocksDB independently of
@@ -297,8 +307,8 @@ public:
      *         the compression option is invalid or unsupported by the linked
      *         RocksDB, the payload version is zero, the encryption provider
      *         cannot be created, the database cannot be opened, metadata is
-     *         missing/corrupted or has an unsupported version, or the metadata
-     *         cannot be persisted.
+     *         missing/corrupted or has an unsupported version, the counters are
+     *         zero or `HEAD > TAIL`, or the metadata cannot be persisted.
      *
      * @note No handle is left open on failure: the database and encrypted
      *       environment are owned by local pointers until every initialization
@@ -307,7 +317,35 @@ public:
     static std::expected<PersistentQueue, std::string> create(
         const std::filesystem::path& aDBFile,
         const ROCKSDB_NAMESPACE::AESBlob& aKey,
-        const PersistentQueueOptions& aOptions = {});
+        const PersistentQueueOptions& aOptions = {})
+    {
+        return createWithBaseEnv(aDBFile,
+                                 aKey,
+                                 aOptions,
+                                 *rocksdb::Env::Default());
+    }
+
+    /**
+     * @brief Same as `create()`, but uses a custom base environment.
+     *
+     * @param[in] aDBFile  Path to the RocksDB database directory.
+     * @param[in] aKey     Master encryption key or an empty blob for plaintext.
+     * @param[in] aOptions Queue options (compression, payload version and
+     *                     encryption provider options).
+     * @param[in] aBaseEnv Base environment to open the database on (or to wrap
+     *                     with `AES_CTR_EncryptionProvider` when encrypted).
+     *                     The caller keeps ownership; the environment must
+     *                     outlive the queue and every other object created on
+     *                     top of it. Primarily intended for custom file systems
+     *                     and fault-injection environments in tests.
+     *
+     * @return Same as `create()`.
+     */
+    static std::expected<PersistentQueue, std::string> createWithBaseEnv(
+        const std::filesystem::path& aDBFile,
+        const ROCKSDB_NAMESPACE::AESBlob& aKey,
+        const PersistentQueueOptions& aOptions,
+        rocksdb::Env& aBaseEnv);
 
     /**
      * @brief Flushes the database and synchronises the WAL.
@@ -343,19 +381,30 @@ public:
     /**
      * @brief Flushes and closes the database.
      *
+     * The database handle is released even if the flush fails; the return value
+     * reports whether the data was flushed and the WAL synchronised
+     * successfully.
+     *
      * After this call operations which need RocksDB (`enqueue()`, `get()`,
      * `pop()`) return `false`; `empty()`, `size()` and repeated `close()`
-     * remain valid. The destructor calls `close()` automatically. The database
+     * remain valid (repeated calls report success). The destructor calls
+     * `close()` automatically and ignores its result; callers that need to
+     * observe a flush failure must call `close()` explicitly. The database
      * handle is always released before the encrypted environment that owns its
      * file system and encryption provider.
+     *
+     * @return `true` if the database was closed cleanly (including when it was
+     *         already closed), `false` if the flush or WAL sync failed.
      */
-    void close()
+    [[nodiscard]] bool close()
     {
+        bool sResult = true;
         if (db_) {
-            flush();
+            sResult = flush();
             db_.reset();
         }
         env_.reset();
+        return sResult;
     }
 
     /**
@@ -363,11 +412,11 @@ public:
      *
      * Issues a `Flush()` and `SyncWAL()` before releasing the database handle.
      *
-     * @throws Nothing: errors from RocksDB flush are ignored.
+     * @throws Nothing: the result of `close()` is ignored.
      */
     inline ~PersistentQueue()
     {
-        close();
+        (void)close();
     }
 
     PersistentQueue(const PersistentQueue&) = delete;
@@ -386,8 +435,9 @@ public:
      *
      * @param[in] aValue Element to enqueue.
      *
-     * @return `true` on success, `false` if serialization or the RocksDB write
-     *         failed (the element is not enqueued in this case).
+     * @return `true` on success, `false` if the queue is closed, the `TAIL`
+     *         counter is exhausted, serialization or the RocksDB write failed
+     *         (the element is not enqueued in this case).
      *
      * @note Logs a critical message via spdlog on failure.
      * @note Exceptions thrown by the serializer are caught and reported as a
@@ -398,6 +448,13 @@ public:
         if (!db_) {
             spdlog::critical("[{:s}] The queue is closed",
                              __FUNCTION__);
+            return false;
+        }
+
+        if (tail_ == std::numeric_limits<Key_t>::max()) {
+            spdlog::critical("[{:s}] Queue position counter exhausted (TAIL=[{:d}])",
+                             __FUNCTION__,
+                             tail_);
             return false;
         }
 
@@ -964,7 +1021,9 @@ private:
 /**
  * @brief Opens (or creates) a persistent FIFO queue.
  *
- * See `PersistentQueue::create()` for the parameters and error conditions.
+ * See `PersistentQueue::create()` and
+ * `PersistentQueue::createWithBaseEnv()` for the parameters and error
+ * conditions.
  *
  * @tparam T               Queue element type.
  * @tparam Serializer      Serializer type.
@@ -979,10 +1038,11 @@ template <typename T,
           std::size_t AlignmentValue>
 requires ValidSerializer<Serializer, T> && ValidDeserializer<Deserializer, T>
 std::expected<PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>, std::string>
-PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::create(
+PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::createWithBaseEnv(
     const std::filesystem::path& aDBFile,
     const ROCKSDB_NAMESPACE::AESBlob& aKey,
-    const PersistentQueueOptions& aOptions)
+    const PersistentQueueOptions& aOptions,
+    rocksdb::Env& aBaseEnv)
 {
     if (!aKey.empty() &&
         ROCKSDB_NAMESPACE::AESBlob::ValidateLength(aKey.getLength(),
@@ -990,6 +1050,19 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::cr
         return std::unexpected(std::format("[{0:s}] Unsupported key length [{1:d}]",
                                            __FUNCTION__,
                                            aKey.getLength()));
+    }
+
+    //
+    // Note: the cipher is validated even in plaintext mode so a mistyped or
+    //       corrupted option is reported instead of silently ignored
+    switch (aOptions.encryption.cipher) {
+        case ROCKSDB_NAMESPACE::AES_EncryptionCipher::AES_CTR:
+            break;
+        default:
+            return std::unexpected(std::format(
+                "[{0:s}] Unsupported encryption cipher [{1:d}], only AES_CTR is supported",
+                __FUNCTION__,
+                static_cast<int>(aOptions.encryption.cipher)));
     }
 
     if (aOptions.payloadVersion == 0) {
@@ -1024,16 +1097,6 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::cr
     std::unique_ptr<rocksdb::Env> sEncryptedEnv;
 
     if (!aKey.empty()) {
-        switch (aOptions.encryption.cipher) {
-            case ROCKSDB_NAMESPACE::AES_EncryptionCipher::AES_CTR:
-                break;
-            default:
-                return std::unexpected(std::format(
-                    "[{0:s}] Unsupported encryption cipher [{1:d}], only AES_CTR is supported",
-                    __FUNCTION__,
-                    static_cast<int>(aOptions.encryption.cipher)));
-        }
-
         auto sProviderResult = ROCKSDB_NAMESPACE::AES_CTR_EncryptionProvider::Create(
             aKey,
             aOptions.encryption);
@@ -1044,8 +1107,7 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::cr
                 sProviderResult.error()));
         }
 
-        auto sBaseEnv = ROCKSDB_NAMESPACE::Env::Default();
-        sEncryptedEnv.reset(ROCKSDB_NAMESPACE::NewEncryptedEnv(sBaseEnv, *sProviderResult));
+        sEncryptedEnv.reset(ROCKSDB_NAMESPACE::NewEncryptedEnv(&aBaseEnv, *sProviderResult));
         if (!sEncryptedEnv) {
             return std::unexpected(std::format(
                 "[{0:s}] Failed to create encrypted RocksDB environment",
@@ -1053,6 +1115,17 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::cr
         }
 
         sOptions.env = sEncryptedEnv.get();
+    } else {
+        const ROCKSDB_NAMESPACE::AES_EncryptionProviderOptions sDefaultEncryption{};
+        const bool sNonDefaultEncryption =
+            aOptions.encryption.prefixLength != sDefaultEncryption.prefixLength ||
+            aOptions.encryption.keyId.has_value() ||
+            aOptions.encryption.authenticate != sDefaultEncryption.authenticate;
+        if (sNonDefaultEncryption) {
+            spdlog::warn("[{:s}] The master key is empty: encryption options are ignored and the queue is opened without encryption",
+                         __FUNCTION__);
+        }
+        sOptions.env = &aBaseEnv;
     }
 
     //
@@ -1143,6 +1216,24 @@ PersistentQueue<T, Serializer, Deserializer, MaxRawDataSize, AlignmentValue>::cr
                 __FUNCTION__,
                 sHeadFound ? "present" : "missing",
                 sTailFound ? "present" : "missing"));
+        }
+
+        if (sHead == 0 || sTail == 0) {
+            return std::unexpected(std::format(
+                "[{0:s}] invalid queue counters (HEAD=[{1:d}], TAIL=[{2:d}]): "
+                "counter values must be positive",
+                __FUNCTION__,
+                sHead,
+                sTail));
+        }
+
+        if (sHead > sTail) {
+            return std::unexpected(std::format(
+                "[{0:s}] corrupted queue counters (HEAD=[{1:d}], TAIL=[{2:d}]): "
+                "HEAD exceeds TAIL",
+                __FUNCTION__,
+                sHead,
+                sTail));
         }
     }
 

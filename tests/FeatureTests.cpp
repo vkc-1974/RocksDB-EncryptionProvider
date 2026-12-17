@@ -49,6 +49,25 @@ constexpr char FeatureFileVersion[] = "fifo_queue.feature.version.db";
 /// @brief Database path for serialization-error queue tests.
 constexpr char FeatureFileSerialization[] = "fifo_queue.feature.serialization.db";
 
+/**
+ * @brief Encodes a queue counter as an 8-byte big-endian string.
+ *
+ * @param[in] aValue Counter value.
+ *
+ * @return Fixed-size big-endian representation.
+ */
+std::string EncodeCounter(const std::uint64_t aValue)
+{
+    std::string sResult(sizeof(aValue), '\0');
+
+    for (std::size_t sIdx = 0; sIdx < sizeof(aValue); ++sIdx) {
+        const std::size_t sShift = 8 * (sizeof(aValue) - 1 - sIdx);
+        sResult[sIdx] = static_cast<char>((aValue >> sShift) & 0xFF);
+    }
+
+    return sResult;
+}
+
 /// @brief Maximum element size of the CLI-message queue used in tests.
 constexpr std::size_t FeatureMaxRawDataSize = 3 * 1024 * 1024;
 
@@ -990,8 +1009,8 @@ BOOST_AUTO_TEST_CASE(test_case_006)
         BOOST_REQUIRE((*sQueue).enqueue(MakeFeatureMessage()));
         BOOST_REQUIRE((*sQueue).flush());
 
-        (*sQueue).close();
-        (*sQueue).close();
+        BOOST_REQUIRE((*sQueue).close() == true);
+        BOOST_REQUIRE((*sQueue).close() == true);
 
         BOOST_REQUIRE((*sQueue).enqueue(MakeFeatureMessage()) == false);
         BOOST_REQUIRE((*sQueue).flush() == true);
@@ -1022,7 +1041,7 @@ BOOST_AUTO_TEST_CASE(test_case_006)
         sNext.field1_ = std::format("cycle-{}", sCycle);
         BOOST_REQUIRE((*sQueue).enqueue(sNext));
         BOOST_REQUIRE((*sQueue).flush());
-        (*sQueue).close();
+        BOOST_REQUIRE((*sQueue).close() == true);
     }
 
     {
@@ -1036,6 +1055,54 @@ BOOST_AUTO_TEST_CASE(test_case_006)
                       FeatureQueue_t::FetchResult::Ok);
         BOOST_REQUIRE_EQUAL(sValue.field1_, "cycle-2");
         BOOST_REQUIRE((*sQueue).pop());
+    }
+
+    RemoveFeaturePath(FeatureFileOptions);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_007)
+{
+    //
+    // The cipher is validated in plaintext mode too, while the remaining
+    // encryption options are ignored for an empty key and do not affect the
+    // database format
+    //
+    RemoveFeaturePath(FeatureFileOptions);
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        PersistentQueueOptions sBadCipher;
+        sBadCipher.encryption.cipher =
+            static_cast<ROCKSDB_NAMESPACE::AES_EncryptionCipher>(-1);
+        const auto sResult = FeatureQueue_t::create(FeatureFileOptions,
+                                                     sEmptyKey,
+                                                     sBadCipher);
+        BOOST_REQUIRE(sResult.has_value() == false);
+        BOOST_REQUIRE(sResult.error().find("cipher") != std::string::npos);
+        BOOST_REQUIRE(std::filesystem::exists(FeatureFileOptions) == false);
+    }
+
+    {
+        PersistentQueueOptions sIgnoredOptions;
+        sIgnoredOptions.encryption.prefixLength = 128;
+        sIgnoredOptions.encryption.authenticate = false;
+        sIgnoredOptions.encryption.keyId = 7;
+        auto sQueue = FeatureQueue_t::create(FeatureFileOptions,
+                                             sEmptyKey,
+                                             sIgnoredOptions);
+        BOOST_REQUIRE(sQueue.has_value());
+        BOOST_REQUIRE((*sQueue).enqueue(MakeFeatureMessage()));
+        BOOST_REQUIRE((*sQueue).close() == true);
+    }
+
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileOptions, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value());
+        PersistenceQueueMessage sValue;
+        BOOST_REQUIRE((*sQueue).fetch(sValue) ==
+                      FeatureQueue_t::FetchResult::Ok);
+        BOOST_REQUIRE_EQUAL(sValue.field1_, "feature-message");
+        BOOST_REQUIRE((*sQueue).close() == true);
     }
 
     RemoveFeaturePath(FeatureFileOptions);
@@ -1262,6 +1329,65 @@ BOOST_AUTO_TEST_CASE(test_case_005)
         BOOST_REQUIRE(sQueue.has_value() == false);
         BOOST_REQUIRE(sQueue.error().find("missing queue counter") !=
                       std::string::npos);
+    }
+
+    RemoveFeaturePath(FeatureFileVersion);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_006)
+{
+    //
+    // Counter values are validated on reopen: zero counters and HEAD > TAIL
+    // are rejected as corruption, and an exhausted TAIL counter refuses new
+    // elements instead of wrapping around
+    //
+    RemoveFeaturePath(FeatureFileVersion);
+    const ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileVersion, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value());
+    }
+
+    RawPutValue(FeatureFileVersion, "meta:HEAD", EncodeCounter(5));
+    RawPutValue(FeatureFileVersion, "meta:TAIL", EncodeCounter(3));
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileVersion, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value() == false);
+        BOOST_REQUIRE(sQueue.error().find("HEAD exceeds TAIL") !=
+                      std::string::npos);
+    }
+
+    RawPutValue(FeatureFileVersion, "meta:HEAD", EncodeCounter(0));
+    RawPutValue(FeatureFileVersion, "meta:TAIL", EncodeCounter(0));
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileVersion, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value() == false);
+        BOOST_REQUIRE(sQueue.error().find("must be positive") !=
+                      std::string::npos);
+    }
+
+    RawPutValue(FeatureFileVersion, "meta:HEAD", EncodeCounter(0));
+    RawPutValue(FeatureFileVersion, "meta:TAIL", EncodeCounter(1));
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileVersion, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value() == false);
+        BOOST_REQUIRE(sQueue.error().find("must be positive") !=
+                      std::string::npos);
+    }
+
+    RawPutValue(FeatureFileVersion,
+                "meta:HEAD",
+                EncodeCounter(1));
+    RawPutValue(FeatureFileVersion,
+                "meta:TAIL",
+                EncodeCounter(std::numeric_limits<std::uint64_t>::max()));
+    {
+        auto sQueue = FeatureQueue_t::create(FeatureFileVersion, sEmptyKey);
+        BOOST_REQUIRE(sQueue.has_value());
+        BOOST_REQUIRE((*sQueue).enqueue(MakeFeatureMessage()) == false);
+        BOOST_REQUIRE_EQUAL((*sQueue).size(),
+                            std::numeric_limits<std::uint64_t>::max() - 1);
     }
 
     RemoveFeaturePath(FeatureFileVersion);

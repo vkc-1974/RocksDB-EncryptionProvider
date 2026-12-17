@@ -87,7 +87,12 @@ int Run(int argc, char* argv[])
                 return static_cast<int>(QueueApp::ExitCode::OperationFailed);
             }
         }
-        sQueue.close();
+        if (!sQueue.close()) {
+            spdlog::critical("[{0:s}] Failed to flush and close the persistence queue [{1:s}]",
+                             __FUNCTION__,
+                             sQueuePath.string());
+            return static_cast<int>(QueueApp::ExitCode::OperationFailed);
+        }
     }
 
     spdlog::info("[{0:s}] Processed [{1:d}] messages from the persistence queue [{2:s}]",

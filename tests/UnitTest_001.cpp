@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <new>
 #include <random>
 #include <set>
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <rocksdb/env.h>
+#include <rocksdb/file_system.h>
 #include <boost/archive/binary_oarchive.hpp>
 #include <boost/archive/binary_iarchive.hpp>
 #include <boost/serialization/serialization.hpp>
@@ -1845,6 +1847,61 @@ using FailingQueue_t = PersistentQueue<TestData,
                                        FailingDeserializer,
                                        PersistentQueueLimits::RocksDBMaxRawDataSize,
                                        PersistentQueueLimits::RecommendedAlignment>;
+
+/**
+ * @brief File system wrapper that can inject new-file failures on demand.
+ *
+ * Used to exercise the `false` return path of `PersistentQueue::close()`:
+ * once `failNewWritableFile` is set, `DB::Flush()` cannot create an SST file
+ * and the flush fails.
+ */
+class FailingWritableFileSystem final: public rocksdb::FileSystemWrapper
+{
+public:
+    /**
+     * @brief Wraps @p aTarget; failure injection starts disabled.
+     *
+     * @param[in] aTarget File system to delegate to.
+     */
+    explicit FailingWritableFileSystem(
+        const std::shared_ptr<rocksdb::FileSystem>& aTarget)
+        : rocksdb::FileSystemWrapper(aTarget)
+    {
+    }
+
+    /// @brief When `true`, every `NewWritableFile()` call fails.
+    bool failNewWritableFile = false;
+
+    /// @brief Returns the file system name.
+    const char* Name() const override
+    {
+        return "FailingWritableFileSystem";
+    }
+
+    /**
+     * @brief Creates a new file or fails when injection is enabled.
+     *
+     * @param[in]  aFileName    File path.
+     * @param[in]  aFileOptions File options.
+     * @param[out] aResult      Created file on success.
+     * @param[out] aDebugContext Optional debug context.
+     *
+     * @return I/O status of the operation.
+     */
+    rocksdb::IOStatus NewWritableFile(
+        const std::string& aFileName,
+        const rocksdb::FileOptions& aFileOptions,
+        std::unique_ptr<rocksdb::FSWritableFile>* aResult,
+        rocksdb::IODebugContext* aDebugContext) override
+    {
+        if (failNewWritableFile) {
+            return rocksdb::IOStatus::IOError(
+                "injected NewWritableFile failure");
+        }
+        return rocksdb::FileSystemWrapper::NewWritableFile(
+            aFileName, aFileOptions, aResult, aDebugContext);
+    }
+};
 } // namespace
 
 BOOST_AUTO_TEST_CASE(test_case_001)
@@ -2035,8 +2092,8 @@ BOOST_AUTO_TEST_CASE(test_case_005)
         AtomicityQueue_t sQueue = OpenTestQueue<AtomicityQueue_t>(TestFile_Atomicity, sEmptyKey);
         BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
 
-        sQueue.close();
-        sQueue.close(); // idempotent
+        BOOST_REQUIRE(sQueue.close() == true);
+        BOOST_REQUIRE(sQueue.close() == true); // idempotent
 
         BOOST_REQUIRE(sQueue.flush() == true);
         BOOST_REQUIRE(sQueue.empty() == false);
@@ -2087,6 +2144,44 @@ BOOST_AUTO_TEST_CASE(test_case_006)
         BOOST_REQUIRE(sQueue.pop() == true);
         BOOST_REQUIRE(sQueue.fetch(sValue) == FailingQueue_t::FetchResult::Empty);
     }
+
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+}
+
+BOOST_AUTO_TEST_CASE(test_case_007)
+{
+    //
+    // `close()` reports a failed flush as `false`, still releases the database
+    // so a repeated `close()` reports success and later operations fail
+    // without touching the handle
+    //
+    std::error_code sErrorCode;
+    std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
+
+    ROCKSDB_NAMESPACE::AESBlob sEmptyKey;
+
+    auto sFileSystem = std::make_shared<FailingWritableFileSystem>(
+        rocksdb::Env::Default()->GetFileSystem());
+    auto sBaseEnv = rocksdb::NewCompositeEnv(sFileSystem);
+    BOOST_REQUIRE(sBaseEnv != nullptr);
+
+    auto sResult = AtomicityQueue_t::createWithBaseEnv(TestFile_Atomicity,
+                                                       sEmptyKey,
+                                                       PersistentQueueOptions{},
+                                                       *sBaseEnv);
+    BOOST_REQUIRE(sResult.has_value());
+
+    AtomicityQueue_t& sQueue = *sResult;
+    BOOST_REQUIRE(sQueue.enqueue(TestArray[0]) == true);
+
+    sFileSystem->failNewWritableFile = true;
+    BOOST_REQUIRE(sQueue.close() == false);
+    BOOST_REQUIRE(sQueue.close() == true); // handle already released
+    BOOST_REQUIRE(sQueue.flush() == true);
+    BOOST_REQUIRE(sQueue.enqueue(TestArray[1]) == false);
+    BOOST_REQUIRE(sQueue.empty() == false);
+    BOOST_REQUIRE_EQUAL(sQueue.size(), 1);
+    BOOST_REQUIRE(sQueue.pop() == false);
 
     std::filesystem::remove_all(TestFile_Atomicity, sErrorCode);
 }
@@ -2324,7 +2419,7 @@ BOOST_AUTO_TEST_CASE(test_case_004)
     BOOST_REQUIRE((*sResult).enqueue(TestArray[1]) == false);
     BOOST_REQUIRE((*sResult).flush() == true);
 
-    sQueue.close();
+    BOOST_REQUIRE(sQueue.close() == true);
 
     auto sReopened = CreateQueue_t::create(TestFile_Create, sEmptyKey);
     BOOST_REQUIRE(sReopened.has_value() == true);

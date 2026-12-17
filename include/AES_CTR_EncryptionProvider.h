@@ -109,7 +109,7 @@ struct AES_EncryptionProviderOptions
  * | 33 + K            | file IV length (`16`)                  | 1         |
  * | 34 + K            | file IV (plain)                        | 16        |
  * | 50 + K            | zero padding                           | -         |
- * | P - 32            | HMAC-SHA256 (when `A == 32`, covers   | 32        |
+ * | P - 32            | HMAC-SHA256 (when `A == 32`, covers    | 32        |
  * |                   | header bytes `[0, P - 32)`)            |           |
  *
  * The minimum prefix length is `50 + K + A`. The default prefix length is 4096
