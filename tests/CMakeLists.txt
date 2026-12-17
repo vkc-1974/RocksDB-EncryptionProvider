@@ -1,6 +1,21 @@
+if (DEFINED ENV{TMPDIR} AND NOT "$ENV{TMPDIR}" STREQUAL "")
+  set(default_test_tmpdir "$ENV{TMPDIR}/rocksdb-ep-tests")
+else()
+  set(default_test_tmpdir "${CMAKE_CURRENT_BINARY_DIR}/tmp")
+endif()
+set(ROCKSDB_EP_TEST_TMPDIR "${default_test_tmpdir}" CACHE PATH
+    "Base directory for isolated RocksDB-EncryptionProvider test data")
+
 add_executable(UnitTest_001
-    UnitTest_001.cpp
+    TestMain.cpp
+    BlockCipherTests.cpp
+    StreamCipherTests.cpp
+    SerializationTests.cpp
+    QueueTests.cpp
+    EncryptionHeaderTests.cpp
+    PersistentQueueTests.cpp
     FeatureTests.cpp
+    QueueConfigTests.cpp
 )
 
 if (MSVC)
@@ -10,6 +25,7 @@ endif()
 target_include_directories(UnitTest_001 PRIVATE
     ${PROJECT_SOURCE_DIR}/apps
     ${PROJECT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
 target_link_libraries(UnitTest_001
@@ -17,13 +33,9 @@ target_link_libraries(UnitTest_001
     rocksdb-ep
     Boost::serialization
     Boost::unit_test_framework
+    Boost::program_options
 )
 
-#
-# Register every Boost.Test suite as a separate CTest test, so failures are
-# reported per suite. Queue-based suites share the same on-disk databases and
-# therefore must not run concurrently.
-#
 set(TEST_SUITES
     Block_Encrypt_Decrypt_test_suite
     Stream_Encrypt_Decrypt_test_suite
@@ -42,39 +54,141 @@ set(TEST_SUITES
     PersistentQueue_PayloadVersion_test_suite
     PersistenceQueueMessage_Serialization_test_suite
     PersistentQueue_SerializationError_test_suite
+    QueueConfig_test_suite
 )
 
-set(SERIAL_TEST_SUITES
-    Simple_Persistent_Queue_test_suite
-    Cyclic_Simple_Persistent_Queue_test_suite
-    Cyclic_Reopen_Persistent_Queue_test_suite
-    Cyclic_Reopen_Encrypted_Persistent_Queue_test_suite
-    PersistentQueue_Atomicity_test_suite
-    PersistentQueue_Create_test_suite
-    PersistentQueue_Compression_test_suite
-    Encryption_Provider_Options_test_suite
-    PersistentQueue_PayloadVersion_test_suite
-    PersistentQueue_SerializationError_test_suite
-)
+set(TEST_ENVIRONMENT)
+if (CMAKE_CXX_FLAGS MATCHES "sanitize=address")
+  list(APPEND TEST_ENVIRONMENT
+      "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp")
+endif()
 
 foreach(suite IN LISTS TEST_SUITES)
+  set(suite_tmp_dir "${ROCKSDB_EP_TEST_TMPDIR}/${suite}")
+  file(MAKE_DIRECTORY "${suite_tmp_dir}")
+
   add_test(NAME ${suite}
       COMMAND UnitTest_001
               --run_test=${suite}
               --log_level=nothing
               --detect_memory_leaks=0)
 
-  if (suite IN_LIST SERIAL_TEST_SUITES)
-    set_tests_properties(${suite} PROPERTIES RUN_SERIAL TRUE)
-  endif()
+  set(suite_environment ${TEST_ENVIRONMENT})
+  list(APPEND suite_environment "TMPDIR=${suite_tmp_dir}")
+  set_tests_properties(${suite} PROPERTIES
+      WORKING_DIRECTORY "${suite_tmp_dir}"
+      ENVIRONMENT "${suite_environment}")
 endforeach()
 
 #
-# OpenSSL allocates thread-local state on RocksDB's long-lived background
-# worker threads. Those allocations are not project leaks, so suppress only
-# those two OpenSSL frames for AddressSanitizer/LeakSanitizer runs.
+# End-to-end CLI checks. Each scenario owns an isolated database root. The
+# wrapper asserts both the exact process exit code and a representative log
+# message, while fixtures ensure setup/cleanup ordering under parallel CTest.
 #
-if (CMAKE_CXX_FLAGS MATCHES "sanitize=address")
-  set_tests_properties(${TEST_SUITES} PROPERTIES
-      ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp")
-endif()
+set(app_test_root "${ROCKSDB_EP_TEST_TMPDIR}/apps")
+set(plain_root "${app_test_root}/plain-root")
+set(encrypted_root "${app_test_root}/encrypted-root")
+set(app_work_dir "${app_test_root}/work")
+file(MAKE_DIRECTORY "${app_work_dir}")
+
+add_test(NAME QueueApps_Plaintext_Writer
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueWriter>"
+            "-DAPP_ARGS=--root;${plain_root};--plaintext;--messages;5"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Enqueued [5] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Plaintext_Writer PROPERTIES
+    FIXTURES_SETUP queue_apps_plaintext
+    RESOURCE_LOCK queue_apps_plaintext_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_Plaintext_Reader
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--root;${plain_root};--plaintext"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Processed [5] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Plaintext_Reader PROPERTIES
+    FIXTURES_REQUIRED queue_apps_plaintext
+    RESOURCE_LOCK queue_apps_plaintext_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_Plaintext_Reader_Empty
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--root;${plain_root};--plaintext"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Processed [0] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Plaintext_Reader_Empty PROPERTIES
+    FIXTURES_REQUIRED queue_apps_plaintext
+    DEPENDS QueueApps_Plaintext_Reader
+    RESOURCE_LOCK queue_apps_plaintext_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_Plaintext_Cleanup
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${plain_root}")
+set_tests_properties(QueueApps_Plaintext_Cleanup PROPERTIES
+    FIXTURES_CLEANUP queue_apps_plaintext
+    DEPENDS QueueApps_Plaintext_Reader_Empty
+    RESOURCE_LOCK queue_apps_plaintext_lock)
+
+add_test(NAME QueueApps_Encrypted_Writer
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueWriter>"
+            "-DAPP_ARGS=--root;${encrypted_root};--messages;2"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Enqueued [2] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Encrypted_Writer PROPERTIES
+    FIXTURES_SETUP queue_apps_encrypted
+    RESOURCE_LOCK queue_apps_encrypted_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_KEY=e2e-correct-passphrase")
+
+add_test(NAME QueueApps_Encrypted_Wrong_Key
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--root;${encrypted_root}"
+            "-DEXPECT_EXIT=1"
+            "-DEXPECT_TEXT=Failed to open the persistence queue"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Encrypted_Wrong_Key PROPERTIES
+    FIXTURES_REQUIRED queue_apps_encrypted
+    RESOURCE_LOCK queue_apps_encrypted_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_KEY=e2e-wrong-passphrase")
+
+add_test(NAME QueueApps_Encrypted_Cleanup
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${encrypted_root}")
+set_tests_properties(QueueApps_Encrypted_Cleanup PROPERTIES
+    FIXTURES_CLEANUP queue_apps_encrypted
+    DEPENDS QueueApps_Encrypted_Wrong_Key
+    RESOURCE_LOCK queue_apps_encrypted_lock)
+
+add_test(NAME QueueApps_Plaintext_Key_Conflict
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--root;${app_test_root}/conflict-root;--plaintext;--key-file;${CMAKE_CURRENT_SOURCE_DIR}/missing-key"
+            "-DEXPECT_EXIT=1"
+            "-DEXPECT_TEXT=mutually exclusive"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Plaintext_Key_Conflict PROPERTIES
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_Invalid_Log_Level
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--root;${app_test_root}/invalid-level-root;--plaintext;--log-level;verbose"
+            "-DEXPECT_EXIT=1"
+            "-DEXPECT_TEXT=Unsupported log level [verbose]"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Invalid_Log_Level PROPERTIES
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")

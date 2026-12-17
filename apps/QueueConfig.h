@@ -10,12 +10,15 @@
 #include <fstream>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <openssl/crypto.h>
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
 #include <openssl/evp.h>
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
 #include <boost/program_options.hpp>
 #include "PersistenceQueueMessage.h"
 
@@ -61,6 +64,88 @@ enum class ExitCode: int
 
 /// @brief Environment variable carrying the queue passphrase.
 constexpr char KeyEnvironmentVariable[] = "ROCKSDB_EP_QUEUE_KEY";
+
+/// @brief Environment variable controlling the application log level.
+constexpr char LogLevelEnvironmentVariable[] = "ROCKSDB_EP_LOG_LEVEL";
+
+/**
+ * @brief Resolves and validates the selected spdlog level.
+ *
+ * An explicit command-line value takes precedence over the environment
+ * variable; when neither is set, `info` is used.
+ *
+ * @param[in] aRequested Explicit `--log-level` value (empty means unspecified).
+ * @param[in] aEnvironment Environment value (empty means unset).
+ *
+ * @return Normalized level name, or an error for an unsupported value.
+ */
+inline std::expected<std::string, std::string> ResolveLogLevel(
+    const std::string& aRequested,
+    const std::string& aEnvironment)
+{
+    const std::string sValue = !aRequested.empty()
+        ? aRequested
+        : (aEnvironment.empty() ? "info" : aEnvironment);
+    constexpr std::array<std::string_view, 7> sAllowed = {
+        "trace", "debug", "info", "warn", "error", "critical", "off"};
+
+    for (const std::string_view sAllowedLevel: sAllowed) {
+        if (sValue == sAllowedLevel) {
+            return sValue;
+        }
+    }
+
+    return std::unexpected(std::string("Unsupported log level [") + sValue +
+                           "]; expected trace, debug, info, warn, error, critical or off");
+}
+
+/**
+ * @brief Initializes the application logger on stderr before CLI parsing.
+ *
+ * This ensures even argument-parsing failures use the application's
+ * diagnostic stream and format.
+ */
+inline void InitializeLogging()
+{
+    auto sLogger = spdlog::get("rocksdb-ep");
+    if (!sLogger) {
+        sLogger = spdlog::stderr_color_mt("rocksdb-ep");
+    }
+    sLogger->set_level(spdlog::level::info);
+    sLogger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%-8l] [%t] %v");
+    sLogger->flush_on(spdlog::level::warn);
+    spdlog::set_default_logger(sLogger);
+}
+
+/**
+ * @brief Configures the CLI logger to write diagnostics to stderr.
+ *
+ * Selects `--log-level`, then `ROCKSDB_EP_LOG_LEVEL`, then `info`; messages at
+ * warning level and above are flushed immediately.
+ *
+ * @param[in] aRequested Explicit CLI value (empty means unspecified).
+ *
+ * @return Empty expected on success, or an error for an unsupported level.
+ */
+inline std::expected<void, std::string> ConfigureLogging(
+    const std::string& aRequested)
+{
+    InitializeLogging();
+    auto sLogger = spdlog::get("rocksdb-ep");
+    sLogger->set_level(spdlog::level::critical);
+
+    const char* sEnvironmentValue = std::getenv(LogLevelEnvironmentVariable);
+    const std::string sEnvironment = sEnvironmentValue != nullptr
+        ? sEnvironmentValue
+        : "";
+    auto sLevelResult = ResolveLogLevel(aRequested, sEnvironment);
+    if (!sLevelResult) {
+        return std::unexpected(sLevelResult.error());
+    }
+
+    sLogger->set_level(spdlog::level::from_str(*sLevelResult));
+    return {};
+}
 
 /// @brief PBKDF2-HMAC-SHA256 iteration count used for passphrase derivation.
 constexpr int KdfIterations = 100000;
@@ -108,7 +193,10 @@ inline void AddCommonOptions(boost::program_options::options_description& aDescr
          "Path to a file containing the queue passphrase (mutually exclusive with the environment key and --plaintext)")
         ("plaintext",
          boost::program_options::bool_switch()->default_value(false),
-         "Open the queue without encryption (mutually exclusive with key sources)");
+         "Open the queue without encryption (mutually exclusive with key sources)")
+        ("log-level",
+         boost::program_options::value<std::string>()->default_value(std::string()),
+         "Log level: trace, debug, info, warn, error, critical or off (overrides ROCKSDB_EP_LOG_LEVEL)");
 }
 
 /**

@@ -22,7 +22,7 @@ on top of RocksDB. Source code was originally taken from the `BlindSpotAgent` pr
 - `src/` — implementations; static library `rocksdb-ep`
   (PUBLIC include dir `${CMAKE_CURRENT_SOURCE_DIR}/../include`, PUBLIC link libs: `RocksDB::rocksdb`,
   `spdlog::spdlog`, `OpenSSL::Crypto`)
-- `tests/` — `UnitTest_001.cpp` (Boost.Test); targets: `UnitTest_001`, add_test `test_UnitTest_001`
+- `tests/` — `TestMain.cpp` (Boost.Test runner) and thematic test translation units; target: `UnitTest_001`
 - `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `PersistenceQueueMessage.h`
   (payload + serializer/deserializer for the persistent queue messages)
 - `cmake/utils.cmake`, `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `README.md`

@@ -217,11 +217,18 @@ Exactly one key source must be selected:
 There is no default key and no passphrase command-line option. The maximum accepted passphrase or
 key-file size is 4096 bytes.
 
+### Logging
+
+Both applications accept `--log-level <trace|debug|info|warn|error|critical|off>`; the default is
+`info`. `ROCKSDB_EP_LOG_LEVEL` may set the same levels and is overridden by the command-line option.
+Diagnostics are written to stderr with timestamps and thread IDs; warning and higher severity
+messages are flushed immediately.
+
 ### Exit codes
 
 `0` success, `1` invalid arguments/configuration/open error/unhandled exception, `2` corrupted or
-unreadable queue data (reader fetch failure), `3` failed queue write operation
-(`enqueue()`/`pop()`).
+unreadable queue data (reader fetch failure), `3` failed queue operation (`enqueue()`/`pop()` or
+final `close()` flush/WAL sync).
 
 ## Payload
 

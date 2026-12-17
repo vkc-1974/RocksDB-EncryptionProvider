@@ -26,6 +26,13 @@ int Run(int argc, char* argv[])
     po::store(po::parse_command_line(argc, argv, sDescription), sVariablesMap);
     po::notify(sVariablesMap);
 
+    auto sLoggingResult = QueueApp::ConfigureLogging(
+        sVariablesMap["log-level"].as<std::string>());
+    if (!sLoggingResult) {
+        spdlog::critical("[{0:s}] {1:s}", __FUNCTION__, sLoggingResult.error());
+        return static_cast<int>(QueueApp::ExitCode::GeneralError);
+    }
+
     const std::string sRoot = sVariablesMap["root"].as<std::string>();
     const std::string sQueueName = sVariablesMap["queue-name"].as<std::string>();
     const std::string sKeyFile = sVariablesMap["key-file"].as<std::string>();
@@ -106,6 +113,7 @@ int Run(int argc, char* argv[])
 int main(int argc, char* argv[])
 {
     try {
+        QueueApp::InitializeLogging();
         return Run(argc, argv);
     } catch (const std::exception& aException) {
         spdlog::critical("[main] Unhandled exception: [{0:s}]", aException.what());
