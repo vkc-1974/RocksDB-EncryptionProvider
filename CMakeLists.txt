@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 include(cmake/utils.cmake)
 
-if (NOT DEFINED VCPKG_ROOT AND DEFINED ENV{VCPKG_ROOT})
+if (NOT DEFINED VCPKG_ROOT AND DEFINED "ENV{VCPKG_ROOT}")
   set(VCPKG_ROOT "$ENV{VCPKG_ROOT}")
 endif()
 
@@ -23,7 +23,7 @@ endif()
 if (WIN32)
   if (NOT DEFINED CMAKE_GENERATOR_PLATFORM)
     set(CMAKE_GENERATOR_PLATFORM "x64")
-    message("DEFINE PLATFORM: " ${CMAKE_GENERATOR_PLATFORM})
+    message("DEFINE PLATFORM: ${CMAKE_GENERATOR_PLATFORM}")
   endif()
 
   if(CMAKE_GENERATOR_PLATFORM STREQUAL "Win32")
@@ -42,9 +42,10 @@ message(STATUS "VCPKG_HOST_TRIPLET: ${VCPKG_HOST_TRIPLET}")
 message(STATUS "VCPKG_TARGET_TRIPLET: ${VCPKG_TARGET_TRIPLET}")
 
 # Set CMake to use vcpkg toolchain
-make_var_path(${VCPKG_ROOT} "scripts/buildsystems/vcpkg.cmake" CMAKE_TOOLCHAIN_FILE)
+make_var_path("${VCPKG_ROOT}" "scripts/buildsystems/vcpkg.cmake" CMAKE_TOOLCHAIN_FILE)
 message(STATUS "CMAKE_TOOLCHAIN_FILE: ${CMAKE_TOOLCHAIN_FILE}")
 
+cmake_policy(SET CMP0167 NEW)
 project("rocksdb-ep" VERSION 1.0.0)
 
 #
@@ -77,72 +78,67 @@ set(ENDLINE "\n")
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
-
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/../bin)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 if (WIN32)
-  if (BUILD_x86)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../bin/$<CONFIG>/x86")
-  endif()
-
-  if (NOT DEFINED VCINSTALLDIR)
-	set(VCINSTALLDIR $ENV{VCINSTALLDIR}) 
-  else()
-	message(FATAL_ERROR "VCINSTALLDIR should come from environment, you should run cmake from VS Command Prompt")
-  endif()
-
-  if (NOT DEFINED VCINSTALLDIR)
-	set(VCINSTALLDIR $CACHE{VCINSTALLDIR0}) 
-  endif()
-
-  if (NOT DEFINED VCINSTALLDIR)
-	message(FATAL_ERROR "VCINSTALLDIR is not defined, did you run cmake from VS Command Prompt?")
-  endif()
-
-  normalize_env_path("${VCINSTALLDIR}" VCINSTALLDIR)
-
-  set(VCINSTALLDIR0 ${VCINSTALLDIR} CACHE STRING "x" FORCE)
-
+  # if (BUILD_x86)
+  #   set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/../bin/$<CONFIG>/x86")
+  # endif()
+  #
+  # if (NOT DEFINED VCINSTALLDIR)
+  #   set(VCINSTALLDIR $ENV{VCINSTALLDIR})
+  # else()
+  #   message(FATAL_ERROR "VCINSTALLDIR should come from environment, you should run cmake from VS Command Prompt")
+  # endif()
+  #
+  # if (NOT DEFINED VCINSTALLDIR)
+  #   set(VCINSTALLDIR $CACHE{VCINSTALLDIR0})
+  # endif()
+  #
+  # if (NOT DEFINED VCINSTALLDIR)
+  #   message(FATAL_ERROR "VCINSTALLDIR is not defined, did you run cmake from VS Command Prompt?")
+  # endif()
+  #
+  # normalize_env_path("${VCINSTALLDIR}" VCINSTALLDIR)
+  #
+  # set(VCINSTALLDIR0 ${VCINSTALLDIR} CACHE STRING "x" FORCE)
   add_compile_definitions(NOMINMAX)
   add_compile_definitions(_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS)
 endif()
   
-message(STATUS "CMAKE_RUNTIME_OUTPUT_DIRECTORY: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
-
-set(CMAKE_INSTALL_PREFIX ${CMAKE_CURRENT_SOURCE_DIR}/install)
-
-
+# message(STATUS "CMAKE_RUNTIME_OUTPUT_DIRECTORY: ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+# set(CMAKE_INSTALL_PREFIX ${CMAKE_CURRENT_SOURCE_DIR}/install)
+#
 #if ("${VCPKG_TRIPLET}" STREQUAL "x64-windows-static")
 #	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 #endif()
-
-set(VCPKG_INSTALLED_DIR ${CMAKE_BINARY_DIR}/vcpkg_installed)
-set(VCPKG_INSTALLED_TOOLS_DIR ${VCPKG_INSTALLED_DIR}/${VCPKG_HOST_TRIPLET}/tools)
+#
+# set(VCPKG_INSTALLED_DIR ${CMAKE_BINARY_DIR}/vcpkg_installed)
+# set(VCPKG_INSTALLED_TOOLS_DIR ${VCPKG_INSTALLED_DIR}/${VCPKG_HOST_TRIPLET}/tools)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 enable_testing()
 
-if (NOT BUILD_x86)
-  # Process `openssl.cfg` configuration if it is provided by VCPKG
-  normalize_env_path("${CMAKE_CURRENT_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/etc/ssl" OPENSSL_CONFIG_DIR_SRC)
-  
-  if (NOT EXISTS "${OPENSSL_CONFIG_DIR_SRC}")
-    message(WARNING "openssl configuration provided by VCPKG ${OPENSSL_CONFIG_DIR_SRC} is absent")
-    set(OPENSSL_CONFIG_DIR_SRC "")
-  endif()
+# if (UNIX)
+#   # Process `openssl.cfg` configuration if it is provided by VCPKG
+#   normalize_env_path("${CMAKE_CURRENT_BINARY_DIR}/vcpkg_installed/${VCPKG_TARGET_TRIPLET}/etc/ssl" OPENSSL_CONFIG_DIR_SRC)
+#   if (EXISTS "${OPENSSL_CONFIG_DIR_SRC}")
+#     message(STATUS "openssl configuration provided by VCPKG: \"${OPENSSL_CONFIG_DIR_SRC}\"")
+#   else()
+#     message(WARNING "openssl configuration provided by VCPKG ${OPENSSL_CONFIG_DIR_SRC} is absent")
+#     set(OPENSSL_CONFIG_DIR_SRC "")
+#   endif()
+# endif()
 
-  find_package(RocksDB CONFIG REQUIRED)
-endif()
-
+find_package(RocksDB CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
-cmake_policy(SET CMP0167 NEW)
-find_package(Boost REQUIRED COMPONENTS serialization unit_test_framework program_options)
-#find_package(reflectcpp CONFIG REQUIRED)
-#find_package(ZeroMQ CONFIG REQUIRED)
-#find_package(crashpad CONFIG REQUIRED)
+find_package(Boost CONFIG REQUIRED COMPONENTS serialization unit_test_framework program_options)
+# find_package(reflectcpp CONFIG REQUIRED)
+# find_package(ZeroMQ CONFIG REQUIRED)
+# find_package(crashpad CONFIG REQUIRED)
 
 add_subdirectory(src)
 add_subdirectory(tests)
@@ -175,4 +171,4 @@ if (ROCKSDB_EP_BUILD_DOCS)
       VERBATIM)
 endif()
 
-message(STATUS "CMAKE_INSTALL_PREFIX: ${CMAKE_INSTALL_PREFIX}")
+# message(STATUS "CMAKE_INSTALL_PREFIX: ${CMAKE_INSTALL_PREFIX}")

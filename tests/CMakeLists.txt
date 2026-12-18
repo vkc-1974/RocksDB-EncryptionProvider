@@ -23,9 +23,9 @@ if (MSVC)
 endif()
 
 target_include_directories(TestMain PRIVATE
-    ${PROJECT_SOURCE_DIR}/apps
-    ${PROJECT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    "${PROJECT_SOURCE_DIR}/apps"
+    "${PROJECT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
 target_link_libraries(TestMain
@@ -73,9 +73,9 @@ foreach(suite IN LISTS TEST_SUITES)
               --log_level=nothing
               --detect_memory_leaks=0)
 
-  set(suite_environment ${TEST_ENVIRONMENT})
+  set(suite_environment "${TEST_ENVIRONMENT}")
   list(APPEND suite_environment "TMPDIR=${suite_tmp_dir}")
-  set_tests_properties(${suite} PROPERTIES
+  set_tests_properties("${suite}" PROPERTIES
       WORKING_DIRECTORY "${suite_tmp_dir}"
       ENVIRONMENT "${suite_environment}")
 endforeach()

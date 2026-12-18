@@ -10,6 +10,7 @@
         "spdlog",
         {
             "name": "openssl",
+            "platform": "windows",
             "features": [ "tools", "ssl3" ]
         },
         "boost-serialization",
