@@ -88,7 +88,7 @@ treated as errors.
 
 - `ctest --test-dir build/linux -C Release -j "$(nproc)"`
 - Every Boost.Test suite is registered as a separate CTest test
-  (`ctest --test-dir build/linux -N` lists 27 unit/E2E tests).
+  (`ctest --test-dir build/linux -N` lists 29 unit/E2E tests).
 - Tests are split into thematic translation units, with `TestMain.cpp` as the
   Boost.Test runner and `TestSupport.hpp` containing shared test helpers.
 - Queue and suite databases use isolated CTest working directories. Set
@@ -198,6 +198,8 @@ mutable OpenSSL contexts and is **not** thread-safe.
 
 - `QueueWriter` enqueues messages into the persistent queue.
 - `QueueReader` reads and removes messages from the persistent queue.
+- Both applications support `--help`: it prints the usage and available options without requiring
+  a key or creating a database.
 
 ### Persistence queue path
 
@@ -209,17 +211,17 @@ mutable OpenSSL contexts and is **not** thread-safe.
 
 Both applications create the parent directories automatically.
 
-### Key sources
+### Passphrase sources
 
-Exactly one key source must be selected:
+Exactly one passphrase source must be selected:
 
-- `--key-file <path>` - read passphrase from a regular, non-empty file (trailing CR/LF stripped);
-- `ROCKSDB_EP_QUEUE_KEY` - read passphrase once from the environment variable, then unset it
+- `--passphrase-file <path>` - read passphrase from a regular, non-empty file (trailing CR/LF stripped);
+- `ROCKSDB_EP_QUEUE_PASSPHRASE` - read passphrase once from the environment variable, then unset it
   (`secure_getenv()` is used on glibc/Linux);
 - `--plaintext` - open the queue without encryption.
 
-There is no default key and no passphrase command-line option. The maximum accepted passphrase or
-key-file size is 4096 bytes.
+There is no default key and no command-line option that accepts a passphrase directly. The maximum
+accepted passphrase or passphrase-file size is 4096 bytes.
 
 ### Logging
 

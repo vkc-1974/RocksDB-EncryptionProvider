@@ -103,54 +103,54 @@ BOOST_AUTO_TEST_CASE(test_build_queue_path_and_parent_directory)
     BOOST_CHECK(sImpossible.has_value() == false);
 }
 
-BOOST_AUTO_TEST_CASE(test_read_key_file_validation_and_newlines)
+BOOST_AUTO_TEST_CASE(test_read_passphrase_file_validation_and_newlines)
 {
     TempDirectory sTemp;
-    const auto sMissing = QueueApp::ReadKeyFile(sTemp.path() / "missing.key");
+    const auto sMissing = QueueApp::ReadPassphraseFile(sTemp.path() / "missing.passphrase");
     BOOST_CHECK(sMissing.has_value() == false);
 
-    const auto sEmptyPath = sTemp.path() / "empty.key";
+    const auto sEmptyPath = sTemp.path() / "empty.passphrase";
     std::ofstream(sEmptyPath, std::ios::binary);
-    const auto sEmpty = QueueApp::ReadKeyFile(sEmptyPath);
+    const auto sEmpty = QueueApp::ReadPassphraseFile(sEmptyPath);
     BOOST_CHECK(sEmpty.has_value() == false);
 
-    const auto sLargePath = sTemp.path() / "large.key";
+    const auto sLargePath = sTemp.path() / "large.passphrase";
     {
         std::ofstream sOutput(sLargePath, std::ios::binary);
         sOutput << std::string(QueueApp::MaxPassphraseLength + 1, 'x');
     }
-    const auto sLarge = QueueApp::ReadKeyFile(sLargePath);
+    const auto sLarge = QueueApp::ReadPassphraseFile(sLargePath);
     BOOST_CHECK(sLarge.has_value() == false);
 
-    const auto sValidPath = sTemp.path() / "valid.key";
+    const auto sValidPath = sTemp.path() / "valid.passphrase";
     {
         std::ofstream sOutput(sValidPath, std::ios::binary);
         sOutput << "correct horse\r\n";
     }
-    const auto sValid = QueueApp::ReadKeyFile(sValidPath);
+    const auto sValid = QueueApp::ReadPassphraseFile(sValidPath);
     BOOST_REQUIRE(sValid.has_value());
     BOOST_CHECK_EQUAL(*sValid, "correct horse");
 }
 
-BOOST_AUTO_TEST_CASE(test_environment_key_is_taken_once)
+BOOST_AUTO_TEST_CASE(test_environment_passphrase_is_taken_once)
 {
-    EnvironmentGuard sGuard(QueueApp::KeyEnvironmentVariable);
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, nullptr);
-    auto sUnset = QueueApp::TakeEnvironmentKey();
+    EnvironmentGuard sGuard(QueueApp::PassphraseEnvironmentVariable);
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, nullptr);
+    auto sUnset = QueueApp::TakeEnvironmentPassphrase();
     BOOST_REQUIRE(sUnset.has_value());
     BOOST_CHECK(sUnset->has_value() == false);
 
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, "one-time-passphrase");
-    auto sTaken = QueueApp::TakeEnvironmentKey();
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, "one-time-passphrase");
+    auto sTaken = QueueApp::TakeEnvironmentPassphrase();
     BOOST_REQUIRE(sTaken.has_value());
     BOOST_REQUIRE(sTaken->has_value());
     BOOST_CHECK_EQUAL(**sTaken, "one-time-passphrase");
-    BOOST_CHECK(std::getenv(QueueApp::KeyEnvironmentVariable) == nullptr);
+    BOOST_CHECK(std::getenv(QueueApp::PassphraseEnvironmentVariable) == nullptr);
 
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, "");
-    auto sEmpty = QueueApp::TakeEnvironmentKey();
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, "");
+    auto sEmpty = QueueApp::TakeEnvironmentPassphrase();
     BOOST_CHECK(sEmpty.has_value() == false);
-    BOOST_CHECK(std::getenv(QueueApp::KeyEnvironmentVariable) == nullptr);
+    BOOST_CHECK(std::getenv(QueueApp::PassphraseEnvironmentVariable) == nullptr);
 }
 
 BOOST_AUTO_TEST_CASE(test_key_derivation_and_source_selection)
@@ -165,36 +165,36 @@ BOOST_AUTO_TEST_CASE(test_key_derivation_and_source_selection)
     BOOST_CHECK(sKey1->getBlob() == sKey2->getBlob());
     BOOST_CHECK(sKey1->getBlob() != sOtherKey->getBlob());
 
-    EnvironmentGuard sGuard(QueueApp::KeyEnvironmentVariable);
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, nullptr);
+    EnvironmentGuard sGuard(QueueApp::PassphraseEnvironmentVariable);
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, nullptr);
     auto sPlain = QueueApp::ResolveQueueKey(true, "");
     BOOST_REQUIRE(sPlain.has_value());
     BOOST_CHECK(sPlain->empty());
 
     TempDirectory sTemp;
-    const auto sKeyFile = sTemp.path() / "passphrase.key";
+    const auto sPassphraseFile = sTemp.path() / "passphrase.txt";
     {
-        std::ofstream sOutput(sKeyFile, std::ios::binary);
+        std::ofstream sOutput(sPassphraseFile, std::ios::binary);
         sOutput << "alpha-passphrase\n";
     }
-    auto sFromFile = QueueApp::ResolveQueueKey(false, sKeyFile.string());
+    auto sFromFile = QueueApp::ResolveQueueKey(false, sPassphraseFile.string());
     BOOST_REQUIRE(sFromFile.has_value());
     BOOST_CHECK(sFromFile->getBlob() == sKey1->getBlob());
 
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, "alpha-passphrase");
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, "alpha-passphrase");
     auto sFromEnvironment = QueueApp::ResolveQueueKey(false, "");
     BOOST_REQUIRE(sFromEnvironment.has_value());
     BOOST_CHECK(sFromEnvironment->getBlob() == sKey1->getBlob());
 
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, "alpha-passphrase");
-    auto sConflict = QueueApp::ResolveQueueKey(false, sKeyFile.string());
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, "alpha-passphrase");
+    auto sConflict = QueueApp::ResolveQueueKey(false, sPassphraseFile.string());
     BOOST_CHECK(sConflict.has_value() == false);
-    BOOST_CHECK(std::getenv(QueueApp::KeyEnvironmentVariable) == nullptr);
+    BOOST_CHECK(std::getenv(QueueApp::PassphraseEnvironmentVariable) == nullptr);
 
-    SetEnvironment(QueueApp::KeyEnvironmentVariable, "alpha-passphrase");
+    SetEnvironment(QueueApp::PassphraseEnvironmentVariable, "alpha-passphrase");
     auto sPlainConflict = QueueApp::ResolveQueueKey(true, "");
     BOOST_CHECK(sPlainConflict.has_value() == false);
-    BOOST_CHECK(std::getenv(QueueApp::KeyEnvironmentVariable) == nullptr);
+    BOOST_CHECK(std::getenv(QueueApp::PassphraseEnvironmentVariable) == nullptr);
 
     std::string sSensitive = "sensitive passphrase";
     QueueApp::SecureWipe(sSensitive);

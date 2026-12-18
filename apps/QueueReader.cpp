@@ -1,5 +1,6 @@
 #include <exception>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <spdlog/spdlog.h>
 #include <boost/program_options.hpp>
@@ -26,6 +27,11 @@ int Run(int argc, char* argv[])
     po::store(po::parse_command_line(argc, argv, sDescription), sVariablesMap);
     po::notify(sVariablesMap);
 
+    if (sVariablesMap.count("help") != 0) {
+        std::cout << "Usage: QueueReader [options]\n\n" << sDescription << std::endl;
+        return static_cast<int>(QueueApp::ExitCode::Success);
+    }
+
     auto sLoggingResult = QueueApp::ConfigureLogging(
         sVariablesMap["log-level"].as<std::string>());
     if (!sLoggingResult) {
@@ -35,10 +41,10 @@ int Run(int argc, char* argv[])
 
     const std::string sRoot = sVariablesMap["root"].as<std::string>();
     const std::string sQueueName = sVariablesMap["queue-name"].as<std::string>();
-    const std::string sKeyFile = sVariablesMap["key-file"].as<std::string>();
+    const std::string sPassphraseFile = sVariablesMap["passphrase-file"].as<std::string>();
     const bool sPlaintext = sVariablesMap["plaintext"].as<bool>();
 
-    auto sKeyResult = QueueApp::ResolveQueueKey(sPlaintext, sKeyFile);
+    auto sKeyResult = QueueApp::ResolveQueueKey(sPlaintext, sPassphraseFile);
     if (!sKeyResult) {
         spdlog::critical("[{0:s}] Failed to configure queue key: [{1:s}]",
                          __FUNCTION__,
@@ -84,9 +90,13 @@ int Run(int argc, char* argv[])
                 return static_cast<int>(QueueApp::ExitCode::DataError);
             }
 
-            spdlog::info("[{0:s}] Received persistence queue message [{1:s}]",
+            spdlog::info("[{0:s}] Received persistence queue message [{1:s}-{2:s}-{3:d}-{4:f}-{5:d}]",
                          __FUNCTION__,
-                         sMessage.field1_);
+                         sMessage.field1_,
+                         sMessage.field2_,
+                         sMessage.field3_,
+                         sMessage.field4_,
+                         sMessage.field5_);
             sProcessedMessages++;
 
             if (sQueue.pop() == false) {

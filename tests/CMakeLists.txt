@@ -91,6 +91,28 @@ set(encrypted_root "${app_test_root}/encrypted-root")
 set(app_work_dir "${app_test_root}/work")
 file(MAKE_DIRECTORY "${app_work_dir}")
 
+add_test(NAME QueueApps_Writer_Help
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueWriter>"
+            "-DAPP_ARGS=--help"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Usage: QueueWriter [options]"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Writer_Help PROPERTIES
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_Reader_Help
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueReader>"
+            "-DAPP_ARGS=--help"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Usage: QueueReader [options]"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_Reader_Help PROPERTIES
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
 add_test(NAME QueueApps_Plaintext_Writer
     COMMAND "${CMAKE_COMMAND}"
             "-DAPP=$<TARGET_FILE:QueueWriter>"
@@ -149,7 +171,7 @@ set_tests_properties(QueueApps_Encrypted_Writer PROPERTIES
     FIXTURES_SETUP queue_apps_encrypted
     RESOURCE_LOCK queue_apps_encrypted_lock
     WORKING_DIRECTORY "${app_work_dir}"
-    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_KEY=e2e-correct-passphrase")
+    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_PASSPHRASE=e2e-correct-passphrase")
 
 add_test(NAME QueueApps_Encrypted_Wrong_Key
     COMMAND "${CMAKE_COMMAND}"
@@ -162,7 +184,7 @@ set_tests_properties(QueueApps_Encrypted_Wrong_Key PROPERTIES
     FIXTURES_REQUIRED queue_apps_encrypted
     RESOURCE_LOCK queue_apps_encrypted_lock
     WORKING_DIRECTORY "${app_work_dir}"
-    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_KEY=e2e-wrong-passphrase")
+    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_PASSPHRASE=e2e-wrong-passphrase")
 
 add_test(NAME QueueApps_Encrypted_Cleanup
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${encrypted_root}")
@@ -171,14 +193,14 @@ set_tests_properties(QueueApps_Encrypted_Cleanup PROPERTIES
     DEPENDS QueueApps_Encrypted_Wrong_Key
     RESOURCE_LOCK queue_apps_encrypted_lock)
 
-add_test(NAME QueueApps_Plaintext_Key_Conflict
+add_test(NAME QueueApps_Plaintext_Passphrase_Conflict
     COMMAND "${CMAKE_COMMAND}"
             "-DAPP=$<TARGET_FILE:QueueReader>"
-            "-DAPP_ARGS=--root;${app_test_root}/conflict-root;--plaintext;--key-file;${CMAKE_CURRENT_SOURCE_DIR}/missing-key"
+            "-DAPP_ARGS=--root;${app_test_root}/conflict-root;--plaintext;--passphrase-file;${CMAKE_CURRENT_SOURCE_DIR}/missing-passphrase"
             "-DEXPECT_EXIT=1"
             "-DEXPECT_TEXT=mutually exclusive"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
-set_tests_properties(QueueApps_Plaintext_Key_Conflict PROPERTIES
+set_tests_properties(QueueApps_Plaintext_Passphrase_Conflict PROPERTIES
     WORKING_DIRECTORY "${app_work_dir}"
     ENVIRONMENT "TMPDIR=${app_work_dir}")
 
