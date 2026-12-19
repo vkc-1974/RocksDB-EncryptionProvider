@@ -194,10 +194,27 @@ called from one thread; use an external mutex wrapper if multi-threaded access i
 thread-safe for encryption/decryption. `AESBlockCipher` remains public, is marked `final`, keeps
 mutable OpenSSL contexts and is **not** thread-safe.
 
+## Process model
+
+`PersistentQueue` is an embedded, **single-process** FIFO queue backed by local disk storage
+through RocksDB. The intended usage is one process that opens the database and acts as both
+producer and consumer, for example accumulating diagnostics or telemetry and draining it when a
+network connection is available. Within that process, multiple handlers may access the queue only
+if calls are serialized externally (e.g., with a mutex or a Boost.Asio strand), because the queue
+itself is single-threaded (see [Thread safety](#thread-safety)).
+
+Multi-process producer/consumer operation is **not supported**: RocksDB holds an exclusive
+`LOCK` on the database directory, so a second process trying to open the same queue fails with
+`IO error: While lock file: .../LOCK: Resource temporarily unavailable`. This is a fundamental
+limitation of RocksDB as an embedded database, not a defect of `PersistentQueue`.
+
 ## Reader / Writer
 
 - `QueueWriter` enqueues messages into the persistent queue.
 - `QueueReader` reads and removes messages from the persistent queue.
+- `QueueWriter` and `QueueReader` are separate example processes: run them sequentially against
+  the same queue. Launching them concurrently fails with the RocksDB lock error described in
+  [Process model](#process-model).
 - Both applications support `--help`: it prints the usage and available options without requiring
   a key or creating a database.
 
