@@ -100,7 +100,7 @@ treated as errors.
   `ROCKSDB_EP_TEST_TMPDIR` during CMake configuration to override the base
   test directory; `TMPDIR` is honored by default.
 - One suite can be run directly, e.g.
-  `./build/bin/TestMain --run_test=Encryption_Header_Validation_test_suite`.
+  `./build/linux/bin/TestMain --run_test=Encryption_Header_Validation_test_suite`.
 
 ## Encryption header
 
