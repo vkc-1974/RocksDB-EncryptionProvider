@@ -31,3 +31,15 @@ target_link_libraries(QueueAsioDemo
     Boost::program_options
     Boost::asio
 )
+
+add_executable(QueueAsioCoroutineDemo
+    QueueAsioCoroutineDemo.cpp
+)
+
+target_link_libraries(QueueAsioCoroutineDemo
+    PRIVATE
+    rocksdb-ep
+    Boost::serialization
+    Boost::program_options
+    Boost::asio
+)

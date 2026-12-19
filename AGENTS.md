@@ -25,7 +25,8 @@ arbitrary Data Encryption Key (DEK), which in turn is encrypted with a master ke
   (PUBLIC include dir `${CMAKE_CURRENT_SOURCE_DIR}/../include`, PUBLIC link libs: `RocksDB::rocksdb`,
   `spdlog::spdlog`, `OpenSSL::Crypto`)
 - `tests/` — `TestMain.cpp` (Boost.Test runner) and thematic test translation units; target: `TestMain`
-- `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `QueueAsioDemo.cpp`, `PersistenceQueueMessage.h`
+- `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `QueueAsioDemo.cpp`,
+  `QueueAsioCoroutineDemo.cpp`, `PersistenceQueueMessage.h`
   (payload + serializer/deserializer for the persistent queue messages)
 - `cmake/utils.cmake`, `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `README.md`
 
@@ -40,7 +41,7 @@ ctest --test-dir build/linux -C Release
 ```
 
 Binaries: `build/linux/bin/TestMain`, `build/linux/bin/QueueWriter`, `build/linux/bin/QueueReader`,
-`build/linux/bin/QueueAsioDemo`.
+`build/linux/bin/QueueAsioDemo`, `build/linux/bin/QueueAsioCoroutineDemo`.
 
 ## Key API notes
 
@@ -56,9 +57,10 @@ Binaries: `build/linux/bin/TestMain`, `build/linux/bin/QueueWriter`, `build/linu
 
 ## Current state / tasks
 
-- AES-CTR Encryption Provider + PersistentQueue implemented and validated (34 CTest tests);
-  end-to-end writer/reader and Boost.Asio timer demo verified.
-- Reader/writer apps and `QueueAsioDemo` implemented (`QueueWriter`, `QueueReader`, `QueueAsioDemo`).
+- AES-CTR Encryption Provider + PersistentQueue implemented and validated (39 CTest tests);
+  end-to-end writer/reader and Boost.Asio timer/coroutine demos verified.
+- Reader/writer apps and Asio demos implemented (`QueueWriter`, `QueueReader`, `QueueAsioDemo`,
+  `QueueAsioCoroutineDemo`).
 - Remaining: git commit of the project, EP improvements (per-file keys/IV), further reader/writer work.
 
 ## Conventions

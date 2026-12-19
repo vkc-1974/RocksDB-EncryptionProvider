@@ -47,6 +47,7 @@ Key (DEK), which in turn is encrypted with a master key (Key Encryption Key, or 
   - Queue writer: `build/linux/bin/QueueWriter`
   - Queue reader: `build/linux/bin/QueueReader`
   - Boost.Asio demo: `build/linux/bin/QueueAsioDemo`
+  - Boost.Asio coroutine demo: `build/linux/bin/QueueAsioCoroutineDemo`
 
 > Note: the `linux` preset uses the `Unix Makefiles` generator. If the build
 > directory was created by an older preset with another generator (e.g. Ninja),
@@ -92,7 +93,7 @@ treated as errors.
 
 - `ctest --test-dir build/linux -C Release -j "$(nproc)"`
 - Every Boost.Test suite is registered as a separate CTest test
-  (`ctest --test-dir build/linux -N` lists 34 unit/E2E tests).
+  (`ctest --test-dir build/linux -N` lists 39 unit/E2E tests).
 - Tests are split into thematic translation units, with `TestMain.cpp` as the
   Boost.Test runner and `TestSupport.hpp` containing shared test helpers.
 - Queue and suite databases use isolated CTest working directories. Set
@@ -205,8 +206,8 @@ through RocksDB. The intended usage is one process that opens the database and a
 producer and consumer, for example accumulating diagnostics or telemetry and draining it when a
 network connection is available. Within that process, multiple handlers may access the queue only
 if calls are serialized externally (e.g., with a mutex or a Boost.Asio strand), because the queue
-itself is single-threaded (see Thread safety above). See Asio demo below for a single-threaded
-Boost.Asio example.
+itself is single-threaded (see Thread safety above). See the Asio demos below for single-threaded
+Boost.Asio examples.
 
 Multi-process producer/consumer operation is **not supported**: RocksDB holds an exclusive
 `LOCK` on the database directory, so a second process trying to open the same queue fails with
@@ -290,6 +291,30 @@ Like the other CLI examples, `QueueAsioDemo` opens the RocksDB database read-wri
 concurrently with `QueueWriter`, `QueueReader` or another `QueueAsioDemo` instance on the same
 queue (see Process model above).
 
+## Asio coroutine demo
+
+`QueueAsioCoroutineDemo` implements the same single-process scenario with C++20 coroutines
+(`boost::asio::awaitable`, `co_spawn()` and `use_awaitable`). It uses the same shared options,
+requires an empty queue at startup and performs the same final invariant checks.
+
+- the coroutine waits on a `steady_timer`, enqueues one `PersistenceQueueMessage`, yields with
+  `co_await boost::asio::post(executor, boost::asio::use_awaitable)`, then fetches, logs and pops
+  the head element;
+- timer cancellation (`operation_aborted`) is treated as a normal shutdown signal;
+- all queue calls still run on one thread, so the single-threaded `PersistentQueue` contract is
+  preserved; synchronous RocksDB operations block the event loop exactly as in the callback
+  version.
+
+Example:
+
+```bash
+./build/linux/bin/QueueAsioCoroutineDemo --root /tmp/queue-asio-coroutine-demo --plaintext \
+    --messages 5 --interval-ms 50
+```
+
+The same process-model restrictions apply: do not run it concurrently with other queue clients on
+the same database.
+
 ## Payload
 
 - Binary payload format is built via Boost.Serialization (`binary_oarchive`) with
@@ -319,8 +344,10 @@ queue (see Process model above).
 - `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a failed
   read/deserialization (`Error`); `QueueReader` exits with code `2` on such an error instead of
   looping.
-- `QueueAsioDemo` exercises the single-process Boost.Asio pattern (one-threaded `io_context`,
-  timer producer, posted drain handler) for plaintext and encrypted queues.
+- `QueueAsioDemo` exercises the single-process Boost.Asio callback pattern (single-threaded
+  `io_context`, timer producer, posted drain handler) for plaintext and encrypted queues.
+- `QueueAsioCoroutineDemo` covers the same flow with `awaitable`/`co_spawn` and
+  `co_await boost::asio::post(...)`.
 - Deferred design work is tracked in `TODO.md` (independent DB-open metadata,
   authenticated data, master-key rotation and a thread-safe queue wrapper).
 - The queue is crash-consistent (atomic batches, big-endian counters) and covered by

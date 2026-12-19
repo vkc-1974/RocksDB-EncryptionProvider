@@ -91,6 +91,9 @@ set(encrypted_root "${app_test_root}/encrypted-root")
 set(asio_root "${app_test_root}/asio-root")
 set(asio_plain_root "${asio_root}/plain")
 set(asio_encrypted_root "${asio_root}/encrypted")
+set(asio_coroutine_root "${app_test_root}/asio-coroutine-root")
+set(asio_coroutine_plain_root "${asio_coroutine_root}/plain")
+set(asio_coroutine_encrypted_root "${asio_coroutine_root}/encrypted")
 set(app_work_dir "${app_test_root}/work")
 file(MAKE_DIRECTORY "${app_work_dir}")
 
@@ -124,6 +127,17 @@ add_test(NAME QueueApps_Asio_Help
             "-DEXPECT_TEXT=Usage: QueueAsioDemo [options]"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
 set_tests_properties(QueueApps_Asio_Help PROPERTIES
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_AsioCoroutine_Help
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueAsioCoroutineDemo>"
+            "-DAPP_ARGS=--help"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Usage: QueueAsioCoroutineDemo [options]"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_AsioCoroutine_Help PROPERTIES
     WORKING_DIRECTORY "${app_work_dir}"
     ENVIRONMENT "TMPDIR=${app_work_dir}")
 
@@ -244,6 +258,44 @@ set_tests_properties(QueueApps_Asio_Cleanup PROPERTIES
     FIXTURES_CLEANUP queue_apps_asio
     DEPENDS "QueueApps_Asio_Plaintext;QueueApps_Asio_Encrypted"
     RESOURCE_LOCK queue_apps_asio_lock)
+
+add_test(NAME QueueApps_AsioCoroutine_Setup
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${asio_coroutine_root}")
+set_tests_properties(QueueApps_AsioCoroutine_Setup PROPERTIES
+    FIXTURES_SETUP queue_apps_asio_coroutine)
+
+add_test(NAME QueueApps_AsioCoroutine_Plaintext
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueAsioCoroutineDemo>"
+            "-DAPP_ARGS=--root;${asio_coroutine_plain_root};--plaintext;--messages;3;--interval-ms;5"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Produced [3] and processed [3] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_AsioCoroutine_Plaintext PROPERTIES
+    FIXTURES_REQUIRED queue_apps_asio_coroutine
+    RESOURCE_LOCK queue_apps_asio_coroutine_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir}")
+
+add_test(NAME QueueApps_AsioCoroutine_Encrypted
+    COMMAND "${CMAKE_COMMAND}"
+            "-DAPP=$<TARGET_FILE:QueueAsioCoroutineDemo>"
+            "-DAPP_ARGS=--root;${asio_coroutine_encrypted_root};--messages;3;--interval-ms;5"
+            "-DEXPECT_EXIT=0"
+            "-DEXPECT_TEXT=Produced [3] and processed [3] messages"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckApp.cmake")
+set_tests_properties(QueueApps_AsioCoroutine_Encrypted PROPERTIES
+    FIXTURES_REQUIRED queue_apps_asio_coroutine
+    RESOURCE_LOCK queue_apps_asio_coroutine_lock
+    WORKING_DIRECTORY "${app_work_dir}"
+    ENVIRONMENT "TMPDIR=${app_work_dir};ROCKSDB_EP_QUEUE_PASSPHRASE=asio-coroutine-e2e-passphrase")
+
+add_test(NAME QueueApps_AsioCoroutine_Cleanup
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${asio_coroutine_root}")
+set_tests_properties(QueueApps_AsioCoroutine_Cleanup PROPERTIES
+    FIXTURES_CLEANUP queue_apps_asio_coroutine
+    DEPENDS "QueueApps_AsioCoroutine_Plaintext;QueueApps_AsioCoroutine_Encrypted"
+    RESOURCE_LOCK queue_apps_asio_coroutine_lock)
 
 add_test(NAME QueueApps_Plaintext_Passphrase_Conflict
     COMMAND "${CMAKE_COMMAND}"
