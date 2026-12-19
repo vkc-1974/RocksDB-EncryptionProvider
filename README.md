@@ -19,8 +19,9 @@ Key (DEK), which in turn is encrypted with a master key (Key Encryption Key, or 
 
 - C++23
 - CMake >= 3.24
-- vcpkg (RocksDB, spdlog, OpenSSL, Boost)
-- OpenSSL, Boost (serialization, test, program_options), spdlog
+- vcpkg (RocksDB, spdlog, OpenSSL, Boost.Asio, Boost.Serialization, Boost.ProgramOptions,
+  Boost.Test)
+- OpenSSL, Boost (serialization, test, program_options, asio), spdlog
 
 ## Setup `vcpkg`
 
@@ -32,7 +33,9 @@ Key (DEK), which in turn is encrypted with a master key (Key Encryption Key, or 
   vcpkg, not the system).
 - Optional manual install: `vcpkg install --triplet x64-linux`
 - Versions currently used by the baseline: RocksDB 11.14.0, spdlog 1.17.0,
-  OpenSSL 3.5.10, Boost 1.92.0 (serialization, test, program_options).
+  OpenSSL 3.5.10, Boost 1.92.0 (serialization, test, program_options, asio).
+  `boost-asio` is requested with `default-features: false` to avoid unnecessary
+  Boost.Date_Time and Boost.Context dependencies.
 
 ## Build notes
 
@@ -40,9 +43,10 @@ Key (DEK), which in turn is encrypted with a master key (Key Encryption Key, or 
 - Build: `cmake --build --preset linux --parallel "$(nproc)"`
 - The project builds with `-Wall -Wextra` and no warnings in its own targets.
 - Binaries:
-  - Test binary: `build/bin/TestMain`
-  - Queue writer: `build/bin/QueueWriter`
-  - Queue reader: `build/bin/QueueReader`
+  - Test binary: `build/linux/bin/TestMain`
+  - Queue writer: `build/linux/bin/QueueWriter`
+  - Queue reader: `build/linux/bin/QueueReader`
+  - Boost.Asio demo: `build/linux/bin/QueueAsioDemo`
 
 > Note: the `linux` preset uses the `Unix Makefiles` generator. If the build
 > directory was created by an older preset with another generator (e.g. Ninja),
@@ -88,7 +92,7 @@ treated as errors.
 
 - `ctest --test-dir build/linux -C Release -j "$(nproc)"`
 - Every Boost.Test suite is registered as a separate CTest test
-  (`ctest --test-dir build/linux -N` lists 29 unit/E2E tests).
+  (`ctest --test-dir build/linux -N` lists 34 unit/E2E tests).
 - Tests are split into thematic translation units, with `TestMain.cpp` as the
   Boost.Test runner and `TestSupport.hpp` containing shared test helpers.
 - Queue and suite databases use isolated CTest working directories. Set
@@ -201,7 +205,8 @@ through RocksDB. The intended usage is one process that opens the database and a
 producer and consumer, for example accumulating diagnostics or telemetry and draining it when a
 network connection is available. Within that process, multiple handlers may access the queue only
 if calls are serialized externally (e.g., with a mutex or a Boost.Asio strand), because the queue
-itself is single-threaded (see [Thread safety](#thread-safety)).
+itself is single-threaded (see Thread safety above). See Asio demo below for a single-threaded
+Boost.Asio example.
 
 Multi-process producer/consumer operation is **not supported**: RocksDB holds an exclusive
 `LOCK` on the database directory, so a second process trying to open the same queue fails with
@@ -214,7 +219,7 @@ limitation of RocksDB as an embedded database, not a defect of `PersistentQueue`
 - `QueueReader` reads and removes messages from the persistent queue.
 - `QueueWriter` and `QueueReader` are separate example processes: run them sequentially against
   the same queue. Launching them concurrently fails with the RocksDB lock error described in
-  [Process model](#process-model).
+  Process model above.
 - Both applications support `--help`: it prints the usage and available options without requiring
   a key or creating a database.
 
@@ -253,6 +258,38 @@ messages are flushed immediately.
 unreadable queue data (reader fetch failure), `3` failed queue operation (`enqueue()`/`pop()` or
 final `close()` flush/WAL sync).
 
+## Asio demo
+
+`QueueAsioDemo` demonstrates the intended single-process use with Boost.Asio. A single-threaded
+`boost::asio::io_context` owns a `boost::asio::steady_timer`:
+
+- the timer handler enqueues one `PersistenceQueueMessage` and posts a drain handler with
+  `boost::asio::post()`;
+- the drain handler fetches the head element, logs it and removes it with `pop()`;
+- the next timer tick is scheduled only after a successful enqueue, so a slow disk does not cause
+  a burst of catch-up timer events.
+
+All `PersistentQueue` calls run sequentially on the same thread, so no external synchronization is
+needed and the queue's single-threaded contract is preserved. The application requires an empty
+queue at startup and verifies after the event loop returns that all requested messages were
+produced and processed and that the queue is empty.
+
+Options in addition to the shared options above:
+
+- `--messages <n>` - number of messages to produce (default `10`);
+- `--interval-ms <n>` - timer interval in milliseconds (default `100`, must be positive).
+
+Example:
+
+```bash
+./build/linux/bin/QueueAsioDemo --root /tmp/queue-asio-demo --plaintext \
+    --messages 5 --interval-ms 50
+```
+
+Like the other CLI examples, `QueueAsioDemo` opens the RocksDB database read-write and cannot run
+concurrently with `QueueWriter`, `QueueReader` or another `QueueAsioDemo` instance on the same
+queue (see Process model above).
+
 ## Payload
 
 - Binary payload format is built via Boost.Serialization (`binary_oarchive`) with
@@ -282,6 +319,8 @@ final `close()` flush/WAL sync).
 - `PersistentQueue::fetch()` distinguishes an empty queue (`Empty`) from a failed
   read/deserialization (`Error`); `QueueReader` exits with code `2` on such an error instead of
   looping.
+- `QueueAsioDemo` exercises the single-process Boost.Asio pattern (one-threaded `io_context`,
+  timer producer, posted drain handler) for plaintext and encrypted queues.
 - Deferred design work is tracked in `TODO.md` (independent DB-open metadata,
   authenticated data, master-key rotation and a thread-safe queue wrapper).
 - The queue is crash-consistent (atomic batches, big-endian counters) and covered by

@@ -15,7 +15,11 @@
         },
         "boost-serialization",
         "boost-test",
-        "boost-program-options"
+        "boost-program-options",
+        {
+            "name": "boost-asio",
+            "default-features": false
+        }
     ],
     "builtin-baseline": "69ccac13b144635f9144fc2aa83767c0b9d6a056"
 }

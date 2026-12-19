@@ -13,8 +13,8 @@ arbitrary Data Encryption Key (DEK), which in turn is encrypted with a master ke
 - C++23 (`CMAKE_CXX_STANDARD 23`)
 - CMake >= 3.24
 - vcpkg (x64-linux triplet): rocksdb 11.14.0, spdlog 1.17.0, openssl 3.5.10, boost 1.92.0
-  (serialization, test, program_options)
-- OpenSSL 3.x (EVP AES-CTR), Boost.Serialization, Boost.Test, Boost.ProgramOptions, spdlog
+  (serialization, test, program_options, asio)
+- OpenSSL 3.x (EVP AES-CTR), Boost.Asio, Boost.Serialization, Boost.Test, Boost.ProgramOptions, spdlog
 - Generator: GNU Make
 
 ## Layout
@@ -25,7 +25,7 @@ arbitrary Data Encryption Key (DEK), which in turn is encrypted with a master ke
   (PUBLIC include dir `${CMAKE_CURRENT_SOURCE_DIR}/../include`, PUBLIC link libs: `RocksDB::rocksdb`,
   `spdlog::spdlog`, `OpenSSL::Crypto`)
 - `tests/` — `TestMain.cpp` (Boost.Test runner) and thematic test translation units; target: `TestMain`
-- `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `PersistenceQueueMessage.h`
+- `apps/` — `QueueWriter.cpp`, `QueueReader.cpp`, `QueueAsioDemo.cpp`, `PersistenceQueueMessage.h`
   (payload + serializer/deserializer for the persistent queue messages)
 - `cmake/utils.cmake`, `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `README.md`
 
@@ -33,13 +33,14 @@ arbitrary Data Encryption Key (DEK), which in turn is encrypted with a master ke
 
 ```
 vcpkg install --triplet x64-linux rocksdb=11.14.0 spdlog=1.17.0 openssl=3.5.10 \
-    boost-serialization=1.92.0 boost-test=1.92.0 boost-program-options=1.92.0
+    boost-serialization=1.92.0 boost-test=1.92.0 boost-program-options=1.92.0 boost-asio=1.92.0
 cmake --preset linux
 cmake --build --preset linux
 ctest --test-dir build/linux -C Release
 ```
 
-Binaries: `build/bin/TestMain`, `build/bin/QueueWriter`, `build/bin/QueueReader`.
+Binaries: `build/linux/bin/TestMain`, `build/linux/bin/QueueWriter`, `build/linux/bin/QueueReader`,
+`build/linux/bin/QueueAsioDemo`.
 
 ## Key API notes
 
@@ -49,12 +50,15 @@ Binaries: `build/bin/TestMain`, `build/bin/QueueWriter`, `build/bin/QueueReader`
 - AES-CTR implemented via OpenSSL EVP; random access at block level through big-endian block counter in IV.
 - `PersistentQueue` (FIFO): HEAD/TAIL counters (`meta:HEAD`, `meta:TAIL`), value keys `queue:{:020}`.
   Persistence queue file path: `<root>/<blob_version>/<queue_name>.db`.
+- `PersistentQueue` is single-threaded (external serialization required) and single-process only:
+  RocksDB takes an exclusive `LOCK` on the database directory, so multi-process producer/consumer
+  use is unsupported.
 
 ## Current state / tasks
 
-- AES-CTR Encryption Provider + PersistentQueue implemented and validated (unit tests: 25/25 on system and
-  via vcpkg; end-to-end writer/reader verified).
-- Reader/writer apps implemented (`QueueWriter`, `QueueReader`).
+- AES-CTR Encryption Provider + PersistentQueue implemented and validated (34 CTest tests);
+  end-to-end writer/reader and Boost.Asio timer demo verified.
+- Reader/writer apps and `QueueAsioDemo` implemented (`QueueWriter`, `QueueReader`, `QueueAsioDemo`).
 - Remaining: git commit of the project, EP improvements (per-file keys/IV), further reader/writer work.
 
 ## Conventions

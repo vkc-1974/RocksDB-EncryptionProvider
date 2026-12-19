@@ -70,7 +70,11 @@ public:
     /// @brief When `true`, every `NewWritableFile()` call fails.
     bool failNewWritableFile = false;
 
-    /// @brief Returns the file system name.
+    /**
+     * @brief Returns the file system name.
+     *
+     * @return File system name string.
+     */
     const char* Name() const override
     {
         return "FailingWritableFileSystem";
